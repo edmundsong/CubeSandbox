@@ -61,6 +61,8 @@ use gdbstub_arch::aarch64::reg::AArch64CoreRegs as CoreRegs;
 #[cfg(all(target_arch = "x86_64", feature = "guest_debug"))]
 use gdbstub_arch::x86::reg::X86_64CoreRegs as CoreRegs;
 use hypervisor::HypervisorType;
+#[cfg(feature = "tdx")]
+use hypervisor::KVM_X86_TDX_VM;
 use hypervisor::{HypervisorVmError, VmOps};
 use linux_loader::cmdline::Cmdline;
 #[cfg(feature = "guest_debug")]
@@ -973,7 +975,7 @@ impl Vm {
         #[cfg(feature = "tdx")]
         let vm = hypervisor
             .create_vm_with_type(if tdx_enabled {
-                2 // KVM_X86_TDX_VM
+                KVM_X86_TDX_VM
             } else {
                 0 // KVM_X86_LEGACY_VM
             })
@@ -2040,42 +2042,25 @@ impl Vm {
         let mut hob = TdHob::start(hob_offset.unwrap());
 
         let mut sorted_sections = sections.to_vec();
-        sorted_sections.retain(|section| matches!(section.r#type, TdvfSectionType::TempMem));
+        sorted_sections.retain(|section| {
+            matches!(
+                section.r#type,
+                TdvfSectionType::TempMem | TdvfSectionType::TdHob
+            )
+        });
 
         sorted_sections.sort_by_key(|section| section.address);
         sorted_sections.reverse();
 
-        for (start, size, ram) in Vm::hob_memory_resources(sorted_sections, &boot_guest_memory) {
-            hob.add_memory_resource(&mem, start, size, ram)
+        for (start, size, unaccepted) in
+            Vm::hob_memory_resources(sorted_sections, &boot_guest_memory)
+        {
+            hob.add_memory_resource(&mem, start, size, unaccepted)
                 .map_err(Error::PopulateHob)?;
         }
 
-        // MMIO regions
-        hob.add_mmio_resource(
-            &mem,
-            arch::layout::MEM_32BIT_DEVICES_START.raw_value(),
-            arch::layout::APIC_START.raw_value()
-                - arch::layout::MEM_32BIT_DEVICES_START.raw_value(),
-        )
-        .map_err(Error::PopulateHob)?;
-        let start_of_device_area = self
-            .memory_manager
-            .lock()
-            .unwrap()
-            .start_of_device_area()
-            .raw_value();
-        let end_of_device_area = self
-            .memory_manager
-            .lock()
-            .unwrap()
-            .end_of_device_area()
-            .raw_value();
-        hob.add_mmio_resource(
-            &mem,
-            start_of_device_area,
-            end_of_device_area - start_of_device_area,
-        )
-        .map_err(Error::PopulateHob)?;
+        // TDVF's HOB lists accepted and unaccepted RAM only. MMIO is
+        // described separately by ACPI and must not be advertised as RAM.
 
         // Loop over the ACPI tables and copy them to the HOB.
 

@@ -34,7 +34,7 @@ use std::fs::File;
 #[cfg(target_arch = "x86_64")]
 use std::os::unix::io::AsRawFd;
 #[cfg(feature = "tdx")]
-use std::os::unix::io::RawFd;
+use std::os::unix::io::{FromRawFd, RawFd};
 use std::result;
 #[cfg(target_arch = "x86_64")]
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -92,7 +92,7 @@ use std::mem;
 use thiserror::Error;
 use vfio_ioctls::VfioDeviceFd;
 #[cfg(feature = "tdx")]
-use vmm_sys_util::{ioctl::ioctl_with_val, ioctl_ioc_nr, ioctl_iowr_nr};
+use vmm_sys_util::{ioctl::ioctl_with_val, ioctl_ioc_nr, ioctl_iow_nr, ioctl_iowr_nr};
 ///
 /// Export generically-named wrappers of kvm-bindings for Unix-based platforms
 ///
@@ -105,7 +105,19 @@ pub use {
 const KVM_CAP_SGX_ATTRIBUTE: u32 = 196;
 
 #[cfg(feature = "tdx")]
-const KVM_EXIT_TDX: u32 = 35;
+const KVM_EXIT_TDX: u32 = 40;
+#[cfg(feature = "tdx")]
+const KVM_EXIT_MEMORY_FAULT: u32 = 39;
+#[cfg(feature = "tdx")]
+const KVM_MEMORY_EXIT_FLAG_PRIVATE: u64 = 1 << 3;
+#[cfg(feature = "tdx")]
+const KVM_SYSTEM_EVENT_TDX_FATAL: u32 = 7;
+#[cfg(feature = "tdx")]
+const KVM_CAP_EXIT_HYPERCALL: u32 = 201;
+#[cfg(feature = "tdx")]
+const KVM_HC_MAP_GPA_RANGE: u64 = 12;
+#[cfg(feature = "tdx")]
+const KVM_MAP_GPA_RANGE_ENCRYPTED: u64 = 1 << 4;
 #[cfg(feature = "tdx")]
 const TDG_VP_VMCALL_GET_QUOTE: u64 = 0x10002;
 #[cfg(feature = "tdx")]
@@ -117,6 +129,55 @@ const TDG_VP_VMCALL_INVALID_OPERAND: u64 = 0x8000000000000000;
 
 #[cfg(feature = "tdx")]
 ioctl_iowr_nr!(KVM_MEMORY_ENCRYPT_OP, KVMIO, 0xba, std::os::raw::c_ulong);
+#[cfg(feature = "tdx")]
+ioctl_iow_nr!(
+    KVM_SET_USER_MEMORY_REGION2,
+    KVMIO,
+    0x49,
+    KvmUserspaceMemoryRegion2
+);
+#[cfg(feature = "tdx")]
+ioctl_iow_nr!(KVM_SET_MEMORY_ATTRIBUTES, KVMIO, 0xd2, KvmMemoryAttributes);
+#[cfg(feature = "tdx")]
+ioctl_iowr_nr!(KVM_CREATE_GUEST_MEMFD, KVMIO, 0xd4, KvmCreateGuestMemfd);
+
+#[cfg(feature = "tdx")]
+const KVM_MEM_GUEST_MEMFD: u32 = 1 << 2;
+#[cfg(feature = "tdx")]
+const KVM_MEMORY_ATTRIBUTE_PRIVATE: u64 = 1 << 3;
+#[cfg(feature = "tdx")]
+const TDX_TD_ATTR_SEPT_VE_DISABLE: u64 = 1 << 28;
+
+#[cfg(feature = "tdx")]
+#[repr(C)]
+struct KvmCreateGuestMemfd {
+    size: u64,
+    flags: u64,
+    reserved: [u64; 6],
+}
+
+#[cfg(feature = "tdx")]
+#[repr(C)]
+struct KvmUserspaceMemoryRegion2 {
+    slot: u32,
+    flags: u32,
+    guest_phys_addr: u64,
+    memory_size: u64,
+    userspace_addr: u64,
+    guest_memfd_offset: u64,
+    guest_memfd: u32,
+    pad1: u32,
+    pad2: [u64; 14],
+}
+
+#[cfg(feature = "tdx")]
+#[repr(C)]
+struct KvmMemoryAttributes {
+    address: u64,
+    size: u64,
+    attributes: u64,
+    flags: u64,
+}
 
 #[cfg(feature = "tdx")]
 #[repr(u32)]
@@ -141,9 +202,6 @@ pub enum TdxExitStatus {
 }
 
 #[cfg(feature = "tdx")]
-const TDX_MAX_NR_CPUID_CONFIGS: usize = 6;
-
-#[cfg(feature = "tdx")]
 #[repr(C)]
 #[derive(Debug, Default)]
 pub struct TdxCpuidConfig {
@@ -156,62 +214,82 @@ pub struct TdxCpuidConfig {
 }
 
 #[cfg(feature = "tdx")]
-#[repr(C)]
 #[derive(Debug, Default)]
 pub struct TdxCapabilities {
+    // The existing CPUID updater consumes these masks; current KVM reports
+    // supported_attrs/supported_xfam and a variable-length CPUID config list.
+    pub supported_attrs: u64,
     pub attrs_fixed0: u64,
     pub attrs_fixed1: u64,
     pub xfam_fixed0: u64,
     pub xfam_fixed1: u64,
     pub nr_cpuid_configs: u32,
-    pub padding: u32,
-    pub cpuid_configs: [TdxCpuidConfig; TDX_MAX_NR_CPUID_CONFIGS],
+    pub cpuid_configs: Vec<TdxCpuidConfig>,
 }
 
+// Linux UAPI: struct kvm_tdx_capabilities, followed by a variable-size
+// struct kvm_cpuid2. Its reserved area places the CPUID header at byte 2048.
 #[cfg(feature = "tdx")]
+#[repr(C)]
+struct KvmTdxCapabilities {
+    supported_attrs: u64,
+    supported_xfam: u64,
+    reserved: [u64; 254],
+    cpuid_nent: u32,
+    cpuid_padding: u32,
+    cpuid_entries: [kvm_bindings::kvm_cpuid_entry2; 256],
+}
+
+// Linux UAPI: struct kvm_tdx_init_vm, excluding its flexible kvm_cpuid2 tail.
+#[cfg(feature = "tdx")]
+#[repr(C)]
+struct KvmTdxInitVm {
+    attributes: u64,
+    xfam: u64,
+    mrconfigid: [u64; 6],
+    mrowner: [u64; 6],
+    mrownerconfig: [u64; 6],
+    mrconfigsvn: u16,
+    mrownerconfigsvn: u16,
+    padding: u32,
+    reserved: [u64; 11],
+}
+
+// Linux UAPI: KVM_EXIT_TDX payload in the kvm_run union. The first union
+// member starts with the userspace return code for every forwarded TDX call.
+#[cfg(feature = "tdx")]
+#[repr(C)]
 #[derive(Copy, Clone)]
 pub struct KvmTdxExit {
-    pub type_: u32,
-    pub pad: u32,
-    pub u: KvmTdxExitU,
+    pub flags: u64,
+    pub nr: u64,
+    pub ret: u64,
+    pub data: [u64; 5],
 }
 
 #[cfg(feature = "tdx")]
 #[repr(C)]
-#[derive(Copy, Clone)]
-pub union KvmTdxExitU {
-    pub vmcall: KvmTdxExitVmcall,
+struct KvmHypercallExit {
+    nr: u64,
+    args: [u64; 6],
+    ret: u64,
+    flags: u64,
 }
 
 #[cfg(feature = "tdx")]
 #[repr(C)]
-#[derive(Debug, Default, Copy, Clone, PartialEq)]
-pub struct KvmTdxExitVmcall {
-    pub type_: u64,
-    pub subfunction: u64,
-    pub reg_mask: u64,
-    pub in_r12: u64,
-    pub in_r13: u64,
-    pub in_r14: u64,
-    pub in_r15: u64,
-    pub in_rbx: u64,
-    pub in_rdi: u64,
-    pub in_rsi: u64,
-    pub in_r8: u64,
-    pub in_r9: u64,
-    pub in_rdx: u64,
-    pub status_code: u64,
-    pub out_r11: u64,
-    pub out_r12: u64,
-    pub out_r13: u64,
-    pub out_r14: u64,
-    pub out_r15: u64,
-    pub out_rbx: u64,
-    pub out_rdi: u64,
-    pub out_rsi: u64,
-    pub out_r8: u64,
-    pub out_r9: u64,
-    pub out_rdx: u64,
+struct KvmMemoryFault {
+    flags: u64,
+    gpa: u64,
+    size: u64,
+}
+
+#[cfg(feature = "tdx")]
+#[derive(Clone, Copy)]
+struct KvmTdxMemoryRegion {
+    gpa: u64,
+    size: u64,
+    userspace_addr: u64,
 }
 
 impl From<kvm_userspace_memory_region> for UserMemoryRegion {
@@ -360,6 +438,14 @@ pub struct KvmVm {
     #[cfg(target_arch = "x86_64")]
     msrs: Vec<MsrEntry>,
     dirty_log_slots: Arc<RwLock<HashMap<u32, KvmDirtyLogSlot>>>,
+    #[cfg(feature = "tdx")]
+    tdx_vm: bool,
+    #[cfg(feature = "tdx")]
+    guest_memfds: Arc<Mutex<HashMap<u32, File>>>,
+    #[cfg(feature = "tdx")]
+    tdx_memory_regions: Arc<RwLock<HashMap<u32, KvmTdxMemoryRegion>>>,
+    #[cfg(feature = "tdx")]
+    first_vcpu: Mutex<Option<Arc<Mutex<VcpuFd>>>>,
 }
 
 impl KvmVm {
@@ -445,11 +531,22 @@ impl vm::Vm for KvmVm {
             .fd
             .create_vcpu(id as u64)
             .map_err(|e| vm::HypervisorVmError::CreateVcpu(e.into()))?;
+        let fd = Arc::new(Mutex::new(fd));
+        #[cfg(feature = "tdx")]
+        if self.tdx_vm && id == 0 {
+            *self.first_vcpu.lock().unwrap() = Some(fd.clone());
+        }
         let vcpu = KvmVcpu {
-            fd: Arc::new(Mutex::new(fd)),
+            fd,
             #[cfg(target_arch = "x86_64")]
             msrs: self.msrs.clone(),
             vm_ops,
+            #[cfg(feature = "tdx")]
+            tdx_vm_fd: self.tdx_vm.then(|| self.fd.clone()),
+            #[cfg(feature = "tdx")]
+            tdx_guest_memfds: self.guest_memfds.clone(),
+            #[cfg(feature = "tdx")]
+            tdx_memory_regions: self.tdx_memory_regions.clone(),
             #[cfg(target_arch = "x86_64")]
             hyperv_synic: AtomicBool::new(false),
         };
@@ -640,6 +737,89 @@ impl vm::Vm for KvmVm {
             region.flags = 0;
         }
 
+        #[cfg(feature = "tdx")]
+        if self.tdx_vm && region.memory_size != 0 {
+            // TDX private pages must have guest_memfd backing. Keep the
+            // userspace mapping as the shared view and the source of the
+            // initial firmware contents.
+            let mut create = KvmCreateGuestMemfd {
+                size: region.memory_size,
+                flags: 0,
+                reserved: [0; 6],
+            };
+            let fd = unsafe {
+                ioctl_with_val(
+                    &self.fd.as_raw_fd(),
+                    KVM_CREATE_GUEST_MEMFD(),
+                    &mut create as *mut _ as std::os::raw::c_ulong,
+                )
+            };
+            if fd < 0 {
+                return Err(vm::HypervisorVmError::CreateUserMemory(
+                    std::io::Error::last_os_error().into(),
+                ));
+            }
+            // SAFETY: KVM_CREATE_GUEST_MEMFD returned an owned file descriptor.
+            let guest_memfd = unsafe { File::from_raw_fd(fd) };
+            let region2 = KvmUserspaceMemoryRegion2 {
+                slot: region.slot,
+                flags: region.flags | KVM_MEM_GUEST_MEMFD,
+                guest_phys_addr: region.guest_phys_addr,
+                memory_size: region.memory_size,
+                userspace_addr: region.userspace_addr,
+                guest_memfd_offset: 0,
+                guest_memfd: fd as u32,
+                pad1: 0,
+                pad2: [0; 14],
+            };
+            let ret = unsafe {
+                ioctl_with_val(
+                    &self.fd.as_raw_fd(),
+                    KVM_SET_USER_MEMORY_REGION2(),
+                    &region2 as *const _ as std::os::raw::c_ulong,
+                )
+            };
+            if ret < 0 {
+                return Err(vm::HypervisorVmError::CreateUserMemory(
+                    std::io::Error::last_os_error().into(),
+                ));
+            }
+            // TDX RAM is private by default. The TD can explicitly convert
+            // pages to shared for device I/O; without this attribute, guest
+            // PAGE.ACCEPT on the unaccepted RAM faults during KVM_RUN.
+            let attrs = KvmMemoryAttributes {
+                address: region.guest_phys_addr,
+                size: region.memory_size,
+                attributes: KVM_MEMORY_ATTRIBUTE_PRIVATE,
+                flags: 0,
+            };
+            let ret = unsafe {
+                ioctl_with_val(
+                    &self.fd.as_raw_fd(),
+                    KVM_SET_MEMORY_ATTRIBUTES(),
+                    &attrs as *const _ as std::os::raw::c_ulong,
+                )
+            };
+            if ret < 0 {
+                return Err(vm::HypervisorVmError::CreateUserMemory(
+                    std::io::Error::last_os_error().into(),
+                ));
+            }
+            self.guest_memfds
+                .lock()
+                .unwrap()
+                .insert(region.slot, guest_memfd);
+            self.tdx_memory_regions.write().unwrap().insert(
+                region.slot,
+                KvmTdxMemoryRegion {
+                    gpa: region.guest_phys_addr,
+                    size: region.memory_size,
+                    userspace_addr: region.userspace_addr,
+                },
+            );
+            return Ok(());
+        }
+
         // SAFETY: Safe because guest regions are guaranteed not to overlap.
         unsafe {
             self.fd
@@ -662,8 +842,17 @@ impl vm::Vm for KvmVm {
         unsafe {
             self.fd
                 .set_user_memory_region(region)
-                .map_err(|e| vm::HypervisorVmError::RemoveUserMemory(e.into()))
+                .map_err(|e| vm::HypervisorVmError::RemoveUserMemory(e.into()))?;
         }
+        #[cfg(feature = "tdx")]
+        if self.tdx_vm {
+            self.tdx_memory_regions
+                .write()
+                .unwrap()
+                .remove(&region.slot);
+            self.guest_memfds.lock().unwrap().remove(&region.slot);
+        }
+        Ok(())
     }
     ///
     /// Returns the preferred CPU target type which can be emulated by KVM on underlying host.
@@ -790,44 +979,95 @@ impl vm::Vm for KvmVm {
     /// Initialize TDX for this VM
     ///
     #[cfg(feature = "tdx")]
-    fn tdx_init(&self, cpuid: &[CpuIdEntry], max_vcpus: u32) -> vm::Result<()> {
-        use std::io::{Error, ErrorKind};
-        let cpuid: Vec<kvm_bindings::kvm_cpuid_entry2> =
-            cpuid.iter().map(|e| (*e).into()).collect();
-        let kvm_cpuid = kvm_bindings::CpuId::from_entries(&cpuid).map_err(|_| {
-            vm::HypervisorVmError::InitializeTdx(Error::new(
-                ErrorKind::Other,
-                "failed to allocate CpuId",
-            ))
+    fn tdx_init(&self, cpuid: &[CpuIdEntry], _max_vcpus: u32) -> vm::Result<()> {
+        // Forward TDVMCALL<MapGPA> as KVM_HC_MAP_GPA_RANGE so userspace can
+        // switch guest_memfd pages between private and shared mappings.
+        let mut cap = kvm_enable_cap {
+            cap: KVM_CAP_EXIT_HYPERCALL,
+            ..Default::default()
+        };
+        cap.args[0] = 1u64 << KVM_HC_MAP_GPA_RANGE;
+        self.fd.enable_cap(&cap).map_err(|e| {
+            vm::HypervisorVmError::InitializeTdx(std::io::Error::from_raw_os_error(e.errno()))
         })?;
 
-        #[repr(C)]
-        struct TdxInitVm {
-            max_vcpus: u32,
-            tsc_khz: u32,
-            attributes: u64,
-            cpuid: u64,
-            mrconfigid: [u64; 6],
-            mrowner: [u64; 6],
-            mrownerconfig: [u64; 6],
-            reserved: [u64; 43],
+        // Current KVM requires the CPUID entries passed to INIT_VM to be
+        // filtered by the per-TD capability table returned by the VM ioctl.
+        let capabilities = tdx_capabilities_for_fd(self.fd.as_raw_fd())
+            .map_err(vm::HypervisorVmError::InitializeTdx)?;
+        if capabilities.supported_attrs & TDX_TD_ATTR_SEPT_VE_DISABLE == 0 {
+            return Err(vm::HypervisorVmError::InitializeTdx(std::io::Error::other(
+                "TDX module lacks SEPT #VE disable required by this guest",
+            )));
         }
-        let data = TdxInitVm {
-            max_vcpus,
-            tsc_khz: 0,
-            attributes: 0,
-            cpuid: kvm_cpuid.as_fam_struct_ptr() as u64,
+        let cpuid: Vec<kvm_bindings::kvm_cpuid_entry2> = cpuid
+            .iter()
+            .filter_map(|entry| {
+                let config = capabilities.cpuid_configs.iter().find(|config| {
+                    config.leaf == entry.function && config.sub_leaf == entry.index
+                })?;
+                let mut filtered: kvm_bindings::kvm_cpuid_entry2 = (*entry).into();
+                filtered.eax &= config.eax;
+                filtered.ebx &= config.ebx;
+                filtered.ecx &= config.ecx;
+                filtered.edx &= config.edx;
+                Some(filtered)
+            })
+            .collect();
+
+        let mut xfam = 0u64;
+        for entry in cpuid.iter() {
+            match (entry.function, entry.index) {
+                // CPUID.(EAX=0xD,ECX=0): XCR0-supported state components.
+                (0xD, 0) => {
+                    xfam |= entry.eax as u64 | ((entry.edx as u64) << 32);
+                }
+                // CPUID.(EAX=0xD,ECX=1): XSS-supported state components
+                // share their component-bit positions in XFAM.
+                (0xD, 1) => {
+                    xfam |= entry.ecx as u64 | ((entry.edx as u64) << 32);
+                }
+                _ => {}
+            }
+        }
+
+        let cpuid_offset = std::mem::size_of::<KvmTdxInitVm>();
+        let payload_size =
+            cpuid_offset + 8 + cpuid.len() * std::mem::size_of::<kvm_bindings::kvm_cpuid_entry2>();
+        // Vec<u64> provides the 8-byte alignment required by the UAPI structs.
+        let mut payload = vec![0u64; payload_size.div_ceil(std::mem::size_of::<u64>())];
+        let init_vm = KvmTdxInitVm {
+            attributes: TDX_TD_ATTR_SEPT_VE_DISABLE,
+            xfam,
             mrconfigid: [0; 6],
             mrowner: [0; 6],
             mrownerconfig: [0; 6],
-            reserved: [0; 43],
+            mrconfigsvn: 0,
+            mrownerconfigsvn: 0,
+            padding: 0,
+            reserved: [0; 11],
         };
+
+        // The current UAPI places a flexible kvm_cpuid2 (nent, padding,
+        // entries[]) immediately after the fixed 256-byte kvm_tdx_init_vm.
+        unsafe {
+            let base = payload.as_mut_ptr().cast::<u8>();
+            base.cast::<KvmTdxInitVm>().write(init_vm);
+            let cpuid_header = base.add(cpuid_offset).cast::<u32>();
+            cpuid_header.write(cpuid.len() as u32);
+            cpuid_header.add(1).write(0);
+            std::ptr::copy_nonoverlapping(
+                cpuid.as_ptr(),
+                cpuid_header.add(2).cast::<kvm_bindings::kvm_cpuid_entry2>(),
+                cpuid.len(),
+            );
+        }
 
         tdx_command(
             &self.fd.as_raw_fd(),
             TdxCommand::InitVm,
             0,
-            &data as *const _ as u64,
+            payload.as_ptr() as u64,
         )
         .map_err(vm::HypervisorVmError::InitializeTdx)
     }
@@ -852,25 +1092,63 @@ impl vm::Vm for KvmVm {
         size: u64,
         measure: bool,
     ) -> vm::Result<()> {
+        let attrs = KvmMemoryAttributes {
+            address: guest_address,
+            size,
+            attributes: KVM_MEMORY_ATTRIBUTE_PRIVATE,
+            flags: 0,
+        };
+        let ret = unsafe {
+            ioctl_with_val(
+                &self.fd.as_raw_fd(),
+                KVM_SET_MEMORY_ATTRIBUTES(),
+                &attrs as *const _ as std::os::raw::c_ulong,
+            )
+        };
+        if ret < 0 {
+            return Err(vm::HypervisorVmError::InitMemRegionTdx(
+                std::io::Error::last_os_error(),
+            ));
+        }
+
+        // The current KVM ABI performs KVM_TDX_INIT_MEM_REGION on an
+        // initialized vCPU fd, not on the VM fd. The VM keeps a reference to
+        // its boot vCPU for this VM-level convenience method.
+        let vcpu = self.first_vcpu.lock().unwrap().clone().ok_or_else(|| {
+            vm::HypervisorVmError::InitMemRegionTdx(std::io::Error::other(
+                "TDX boot vCPU has not been created",
+            ))
+        })?;
         #[repr(C)]
         struct TdxInitMemRegion {
             host_address: u64,
             guest_address: u64,
             pages: u64,
         }
-        let data = TdxInitMemRegion {
+        let mut data = TdxInitMemRegion {
             host_address,
             guest_address,
             pages: size / 4096,
         };
-
-        tdx_command(
-            &self.fd.as_raw_fd(),
-            TdxCommand::InitMemRegion,
-            u32::from(measure),
-            &data as *const _ as u64,
-        )
-        .map_err(vm::HypervisorVmError::InitMemRegionTdx)
+        let fd = vcpu.lock().unwrap();
+        loop {
+            match tdx_command(
+                &fd.as_raw_fd(),
+                TdxCommand::InitMemRegion,
+                u32::from(measure),
+                &mut data as *mut _ as u64,
+            ) {
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    continue;
+                }
+                result => return result.map_err(vm::HypervisorVmError::InitMemRegionTdx),
+            }
+        }
     }
     /// Downcast to the underlying KvmVm type
     fn as_any(&self) -> &dyn Any {
@@ -887,28 +1165,76 @@ fn tdx_command(
 ) -> std::result::Result<(), std::io::Error> {
     #[repr(C)]
     struct TdxIoctlCmd {
-        command: TdxCommand,
-        metadata: u32,
+        id: u32,
+        flags: u32,
         data: u64,
+        hw_error: u64,
     }
-    let cmd = TdxIoctlCmd {
-        command,
-        metadata,
+    let mut cmd = TdxIoctlCmd {
+        id: command as u32,
+        flags: metadata,
         data,
+        hw_error: 0,
     };
     // SAFETY: FFI call. All input parameters are valid.
     let ret = unsafe {
         ioctl_with_val(
             fd,
             KVM_MEMORY_ENCRYPT_OP(),
-            &cmd as *const TdxIoctlCmd as std::os::raw::c_ulong,
+            &mut cmd as *mut TdxIoctlCmd as std::os::raw::c_ulong,
         )
     };
 
     if ret < 0 {
-        return Err(std::io::Error::last_os_error());
+        let error = std::io::Error::last_os_error();
+        return Err(std::io::Error::new(
+            error.kind(),
+            format!("{error} (KVM TDX hw_error=0x{:x})", cmd.hw_error),
+        ));
     }
     Ok(())
+}
+
+#[cfg(feature = "tdx")]
+fn tdx_capabilities_for_fd(fd: RawFd) -> std::result::Result<TdxCapabilities, std::io::Error> {
+    // KVM's UAPI embeds a flexible kvm_cpuid2 after 2048 bytes of
+    // fixed capability data. Request room for the maximum KVM CPUID set.
+    let mut kernel_caps: KvmTdxCapabilities = unsafe { std::mem::zeroed() };
+    kernel_caps.cpuid_nent = kernel_caps.cpuid_entries.len() as u32;
+
+    tdx_command(
+        &fd,
+        TdxCommand::Capabilities,
+        0,
+        &mut kernel_caps as *mut _ as u64,
+    )?;
+
+    let nr_cpuid_configs = kernel_caps
+        .cpuid_nent
+        .min(kernel_caps.cpuid_entries.len() as u32);
+    let cpuid_configs = kernel_caps
+        .cpuid_entries
+        .iter()
+        .take(nr_cpuid_configs as usize)
+        .map(|entry| TdxCpuidConfig {
+            leaf: entry.function,
+            sub_leaf: entry.index,
+            eax: entry.eax,
+            ebx: entry.ebx,
+            ecx: entry.ecx,
+            edx: entry.edx,
+        })
+        .collect();
+
+    Ok(TdxCapabilities {
+        // The CPUID updater uses fixed0/fixed1 masks. Restrict its existing
+        // CPUID bits to the XFAM components KVM says are usable.
+        supported_attrs: kernel_caps.supported_attrs,
+        xfam_fixed0: kernel_caps.supported_xfam,
+        nr_cpuid_configs,
+        cpuid_configs,
+        ..Default::default()
+    })
 }
 
 /// Wrapper over KVM system ioctls.
@@ -1043,6 +1369,14 @@ impl hypervisor::Hypervisor for KvmHypervisor {
                 fd: vm_fd,
                 msrs,
                 dirty_log_slots: Arc::new(RwLock::new(HashMap::new())),
+                #[cfg(feature = "tdx")]
+                tdx_vm: vm_type == crate::KVM_X86_TDX_VM,
+                #[cfg(feature = "tdx")]
+                guest_memfds: Arc::new(Mutex::new(HashMap::new())),
+                #[cfg(feature = "tdx")]
+                tdx_memory_regions: Arc::new(RwLock::new(HashMap::new())),
+                #[cfg(feature = "tdx")]
+                first_vcpu: Mutex::new(None),
             }))
         }
 
@@ -1051,6 +1385,14 @@ impl hypervisor::Hypervisor for KvmHypervisor {
             Ok(Arc::new(KvmVm {
                 fd: vm_fd,
                 dirty_log_slots: Arc::new(RwLock::new(HashMap::new())),
+                #[cfg(feature = "tdx")]
+                tdx_vm: vm_type == crate::KVM_X86_TDX_VM,
+                #[cfg(feature = "tdx")]
+                guest_memfds: Arc::new(Mutex::new(HashMap::new())),
+                #[cfg(feature = "tdx")]
+                tdx_memory_regions: Arc::new(RwLock::new(HashMap::new())),
+                #[cfg(feature = "tdx")]
+                first_vcpu: Mutex::new(None),
             }))
         }
     }
@@ -1111,20 +1453,14 @@ impl hypervisor::Hypervisor for KvmHypervisor {
     ///
     #[cfg(feature = "tdx")]
     fn tdx_capabilities(&self) -> hypervisor::Result<TdxCapabilities> {
-        let data = TdxCapabilities {
-            nr_cpuid_configs: TDX_MAX_NR_CPUID_CONFIGS as u32,
-            ..Default::default()
-        };
-
-        tdx_command(
-            &self.kvm.as_raw_fd(),
-            TdxCommand::Capabilities,
-            0,
-            &data as *const _ as u64,
-        )
-        .map_err(|e| hypervisor::HypervisorError::TdxCapabilities(e.into()))?;
-
-        Ok(data)
+        // KVM_TDX_CAPABILITIES is a VM ioctl in the current upstream ABI,
+        // not a system-fd ioctl. Query it on a short-lived TDX VM fd.
+        let tdx_vm = self
+            .kvm
+            .create_vm_with_type(crate::KVM_X86_TDX_VM)
+            .map_err(|e| hypervisor::HypervisorError::TdxCapabilities(e.into()))?;
+        tdx_capabilities_for_fd(tdx_vm.as_raw_fd())
+            .map_err(|e| hypervisor::HypervisorError::TdxCapabilities(e.into()))
     }
 
     ///
@@ -1147,9 +1483,111 @@ pub struct KvmVcpu {
     #[cfg(target_arch = "x86_64")]
     msrs: Vec<MsrEntry>,
     vm_ops: Option<Arc<dyn vm::VmOps>>,
+    #[cfg(feature = "tdx")]
+    tdx_vm_fd: Option<Arc<VmFd>>,
+    #[cfg(feature = "tdx")]
+    tdx_guest_memfds: Arc<Mutex<HashMap<u32, File>>>,
+    #[cfg(feature = "tdx")]
+    tdx_memory_regions: Arc<RwLock<HashMap<u32, KvmTdxMemoryRegion>>>,
     #[cfg(target_arch = "x86_64")]
     hyperv_synic: AtomicBool,
 }
+#[cfg(feature = "tdx")]
+impl KvmVcpu {
+    fn tdx_convert_memory(&self, gpa: u64, size: u64, private: bool) -> std::io::Result<()> {
+        if gpa % 4096 != 0 || size == 0 || size % 4096 != 0 {
+            return Err(std::io::Error::other("unaligned or empty TDX memory range"));
+        }
+        let end = gpa
+            .checked_add(size)
+            .ok_or_else(|| std::io::Error::other("TDX memory range overflow"))?;
+        let slot_region =
+            self.tdx_memory_regions
+                .read()
+                .unwrap()
+                .iter()
+                .find_map(|(&slot, &region)| {
+                    region
+                        .gpa
+                        .checked_add(region.size)
+                        .filter(|&region_end| gpa >= region.gpa && end <= region_end)
+                        .map(|_| (slot, region))
+                });
+        let Some((slot, region)) = slot_region else {
+            // MMIO does not have a guest_memfd memslot and is already shared.
+            return if private {
+                Err(std::io::Error::other(format!(
+                    "TDX private range outside guest RAM: {gpa:#x}+{size:#x}"
+                )))
+            } else {
+                Ok(())
+            };
+        };
+        let vm_fd = self
+            .tdx_vm_fd
+            .as_ref()
+            .ok_or_else(|| std::io::Error::other("TDX memory conversion on non-TDX VM"))?;
+        let attrs = KvmMemoryAttributes {
+            address: gpa,
+            size,
+            attributes: if private {
+                KVM_MEMORY_ATTRIBUTE_PRIVATE
+            } else {
+                0
+            },
+            flags: 0,
+        };
+        let ret = unsafe {
+            ioctl_with_val(
+                &vm_fd.as_raw_fd(),
+                KVM_SET_MEMORY_ATTRIBUTES(),
+                &attrs as *const _ as std::os::raw::c_ulong,
+            )
+        };
+        if ret < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+
+        let offset = gpa - region.gpa;
+        if private {
+            // Clear the shared userspace view after making the page private.
+            let address = region
+                .userspace_addr
+                .checked_add(offset)
+                .ok_or_else(|| std::io::Error::other("TDX host address overflow"))?;
+            let length = usize::try_from(size)
+                .map_err(|_| std::io::Error::other("TDX memory range too large"))?;
+            let ret =
+                unsafe { libc::madvise(address as *mut libc::c_void, length, libc::MADV_DONTNEED) };
+            if ret < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        } else {
+            // Discard the encrypted backing after making the page shared.
+            let memfds = self.tdx_guest_memfds.lock().unwrap();
+            let memfd = memfds
+                .get(&slot)
+                .ok_or_else(|| std::io::Error::other("TDX guest_memfd missing"))?;
+            let offset = libc::off_t::try_from(offset)
+                .map_err(|_| std::io::Error::other("TDX guest_memfd offset too large"))?;
+            let length = libc::off_t::try_from(size)
+                .map_err(|_| std::io::Error::other("TDX guest_memfd range too large"))?;
+            let ret = unsafe {
+                libc::fallocate(
+                    memfd.as_raw_fd(),
+                    libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                    offset,
+                    length,
+                )
+            };
+            if ret < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Implementation of Vcpu trait for KVM
 /// Example:
 /// #[cfg(feature = "kvm")]
@@ -1640,7 +2078,8 @@ impl cpu::Vcpu for KvmVcpu {
     /// Triggers the running of the current virtual CPU returning an exit reason.
     ///
     fn run(&self) -> std::result::Result<cpu::VmExit, cpu::HypervisorCpuError> {
-        match self.fd.lock().unwrap().run() {
+        let mut fd = self.fd.lock().unwrap();
+        match fd.run() {
             Ok(run) => match run {
                 #[cfg(target_arch = "x86_64")]
                 VcpuExit::IoIn(addr, data) => {
@@ -1667,8 +2106,23 @@ impl cpu::Vcpu for KvmVcpu {
                 #[cfg(target_arch = "x86_64")]
                 VcpuExit::IoapicEoi(vector) => Ok(cpu::VmExit::IoapicEoi(vector)),
                 #[cfg(target_arch = "x86_64")]
-                VcpuExit::Shutdown | VcpuExit::Hlt => Ok(cpu::VmExit::Reset),
+                VcpuExit::Shutdown => {
+                    warn!("KVM vCPU exited with shutdown");
+                    Ok(cpu::VmExit::Reset)
+                }
+                #[cfg(target_arch = "x86_64")]
+                VcpuExit::Hlt => {
+                    warn!("KVM vCPU exited with halt");
+                    Ok(cpu::VmExit::Reset)
+                }
 
+                #[cfg(all(feature = "tdx", target_arch = "x86_64"))]
+                VcpuExit::SystemEvent(event_type, regs)
+                    if event_type == KVM_SYSTEM_EVENT_TDX_FATAL =>
+                {
+                    error!("TDX guest reported a fatal error (registers {regs:x?})");
+                    Ok(cpu::VmExit::Shutdown)
+                }
                 #[cfg(target_arch = "aarch64")]
                 VcpuExit::SystemEvent(event_type, flags) => {
                     use kvm_bindings::{KVM_SYSTEM_EVENT_RESET, KVM_SYSTEM_EVENT_SHUTDOWN};
@@ -1707,6 +2161,8 @@ impl cpu::Vcpu for KvmVcpu {
 
                     Ok(cpu::VmExit::Ignore)
                 }
+                #[cfg(feature = "tdx")]
+                VcpuExit::Hypercall if self.tdx_vm_fd.is_some() => Ok(cpu::VmExit::TdxHypercall),
                 VcpuExit::Hyperv => Ok(cpu::VmExit::Hyperv),
                 #[cfg(feature = "tdx")]
                 VcpuExit::Unsupported(KVM_EXIT_TDX) => Ok(cpu::VmExit::Tdx),
@@ -1718,13 +2174,43 @@ impl cpu::Vcpu for KvmVcpu {
                 ))),
             },
 
-            Err(ref e) => match e.errno() {
-                libc::EAGAIN | libc::EINTR => Ok(cpu::VmExit::Ignore),
-                _ => Err(cpu::HypervisorCpuError::RunVcpu(anyhow!(
-                    "VCPU error {:?}",
-                    e
-                ))),
-            },
+            Err(ref e) => {
+                #[cfg(feature = "tdx")]
+                if self.tdx_vm_fd.is_some() && e.errno() == libc::EFAULT {
+                    let run = fd.get_kvm_run();
+                    if run.exit_reason == KVM_EXIT_MEMORY_FAULT {
+                        // SAFETY: KVM_EXIT_MEMORY_FAULT defines this union layout.
+                        let fault = unsafe {
+                            &*((&run.__bindgen_anon_1 as *const kvm_run__bindgen_ty_1)
+                                .cast::<KvmMemoryFault>())
+                        };
+                        let (gpa, size, flags) = (fault.gpa, fault.size, fault.flags);
+                        if flags & !KVM_MEMORY_EXIT_FLAG_PRIVATE != 0 {
+                            return Err(cpu::HypervisorCpuError::RunVcpu(anyhow!(
+                                "unsupported TDX memory fault flags {flags:#x}"
+                            )));
+                        }
+                        let private = flags & KVM_MEMORY_EXIT_FLAG_PRIVATE != 0;
+                        debug!("TDX memory fault gpa={gpa:#x} size={size:#x} private={private}");
+                        return self
+                            .tdx_convert_memory(gpa, size, private)
+                            .map(|_| cpu::VmExit::Ignore)
+                            .map_err(|err| {
+                                cpu::HypervisorCpuError::RunVcpu(anyhow!(
+                                    "TDX memory fault {gpa:#x}+{size:#x}: {err}"
+                                ))
+                            });
+                    }
+                    warn!("TDX KVM_RUN EFAULT with exit_reason={}", run.exit_reason);
+                }
+                match e.errno() {
+                    libc::EAGAIN | libc::EINTR => Ok(cpu::VmExit::Ignore),
+                    _ => Err(cpu::HypervisorCpuError::RunVcpu(anyhow!(
+                        "VCPU error {:?}",
+                        e
+                    ))),
+                }
+            }
         }
     }
     #[cfg(target_arch = "x86_64")]
@@ -2212,6 +2698,32 @@ impl cpu::Vcpu for KvmVcpu {
         .map_err(cpu::HypervisorCpuError::InitializeTdx)
     }
 
+    #[cfg(feature = "tdx")]
+    fn handle_tdx_hypercall(&self) -> cpu::Result<()> {
+        let mut vcpu_fd = self.fd.lock().unwrap();
+        let run = vcpu_fd.get_kvm_run();
+        // SAFETY: KVM_EXIT_HYPERCALL defines this layout in the kvm_run union.
+        let hypercall = unsafe {
+            &mut *((&mut run.__bindgen_anon_1 as *mut kvm_run__bindgen_ty_1)
+                .cast::<KvmHypercallExit>())
+        };
+        if hypercall.nr != KVM_HC_MAP_GPA_RANGE {
+            return Err(cpu::HypervisorCpuError::RunVcpu(anyhow!(
+                "unexpected TDX hypercall {}",
+                hypercall.nr
+            )));
+        }
+        let gpa = hypercall.args[0];
+        let size = hypercall.args[1]
+            .checked_mul(4096)
+            .ok_or_else(|| cpu::HypervisorCpuError::RunVcpu(anyhow!("TDX MapGPA size overflow")))?;
+        let private = hypercall.args[2] & KVM_MAP_GPA_RANGE_ENCRYPTED != 0;
+        debug!("TDX MapGPA {gpa:#x}+{size:#x} private={private}");
+        self.tdx_convert_memory(gpa, size, private)
+            .map_err(|e| cpu::HypervisorCpuError::RunVcpu(anyhow!("TDX MapGPA failed: {e}")))?;
+        hypercall.ret = 0;
+        Ok(())
+    }
     ///
     /// Set the "immediate_exit" state
     ///
@@ -2226,21 +2738,14 @@ impl cpu::Vcpu for KvmVcpu {
     fn get_tdx_exit_details(&mut self) -> cpu::Result<TdxExitDetails> {
         let mut fd = self.fd.as_ref().lock().unwrap();
         let kvm_run = fd.get_kvm_run();
-        // SAFETY: accessing a union field in a valid structure
-        let tdx_vmcall = unsafe {
-            &mut (*((&mut kvm_run.__bindgen_anon_1) as *mut kvm_run__bindgen_ty_1
-                as *mut KvmTdxExit))
-                .u
-                .vmcall
+        // SAFETY: KVM_EXIT_TDX defines the kvm_run union layout.
+        let tdx_exit = unsafe {
+            &mut *((&mut kvm_run.__bindgen_anon_1 as *mut kvm_run__bindgen_ty_1)
+                .cast::<KvmTdxExit>())
         };
+        tdx_exit.ret = TDG_VP_VMCALL_INVALID_OPERAND;
 
-        tdx_vmcall.status_code = TDG_VP_VMCALL_INVALID_OPERAND;
-
-        if tdx_vmcall.type_ != 0 {
-            return Err(cpu::HypervisorCpuError::UnknownTdxVmCall);
-        }
-
-        match tdx_vmcall.subfunction {
+        match tdx_exit.nr {
             TDG_VP_VMCALL_GET_QUOTE => Ok(TdxExitDetails::GetQuote),
             TDG_VP_VMCALL_SETUP_EVENT_NOTIFY_INTERRUPT => {
                 Ok(TdxExitDetails::SetupEventNotifyInterrupt)
@@ -2256,15 +2761,12 @@ impl cpu::Vcpu for KvmVcpu {
     fn set_tdx_status(&mut self, status: TdxExitStatus) {
         let mut fd = self.fd.as_ref().lock().unwrap();
         let kvm_run = fd.get_kvm_run();
-        // SAFETY: accessing a union field in a valid structure
-        let tdx_vmcall = unsafe {
-            &mut (*((&mut kvm_run.__bindgen_anon_1) as *mut kvm_run__bindgen_ty_1
-                as *mut KvmTdxExit))
-                .u
-                .vmcall
+        // SAFETY: KVM_EXIT_TDX defines the kvm_run union layout.
+        let tdx_exit = unsafe {
+            &mut *((&mut kvm_run.__bindgen_anon_1 as *mut kvm_run__bindgen_ty_1)
+                .cast::<KvmTdxExit>())
         };
-
-        tdx_vmcall.status_code = match status {
+        tdx_exit.ret = match status {
             TdxExitStatus::Success => TDG_VP_VMCALL_SUCCESS,
             TdxExitStatus::InvalidOperand => TDG_VP_VMCALL_INVALID_OPERAND,
         };

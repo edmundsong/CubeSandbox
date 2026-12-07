@@ -20,8 +20,10 @@ The TDShim firmware can be found in the
 
 ## Cloud Hypervisor support
 
-First, you must be running on a machine with TDX enabled in hardware, and
-with the host OS compiled from the [KVM TDX tree](https://github.com/intel/tdx/tree/kvm).
+First, you must be running on a machine with TDX enabled in hardware and a
+host kernel with KVM TDX support. The historical [KVM TDX tree](https://github.com/intel/tdx/tree/kvm)
+was needed for older kernels; use the UAPI of the running kernel when building
+the VMM.
 
 Cloud Hypervisor can run TDX VM (Trust Domain) by loading a TD firmware,
 which will then load the guest kernel from the image. The image must be custom
@@ -60,8 +62,8 @@ guest image containing the TDX enlightened kernel. The latest image
 meaning it will be printing guest kernel logs to the `virtio-console` device.
 
 ```bash
-./cloud-hypervisor \
-    --platform tdx=on
+./target/debug/cube-hypervisor \
+    --platform tdx=on \
     --firmware edk2-staging/Build/OvmfCh/RELEASE_GCC5/FV/OVMF.fd \
     --cpus boot=1 \
     --memory size=1G \
@@ -72,8 +74,8 @@ And here is the alternative command when looking for debug logs from the
 firmware:
 
 ```bash
-./cloud-hypervisor \
-    --platform tdx=on
+./target/debug/cube-hypervisor \
+    --platform tdx=on \
     --firmware edk2-staging/Build/OvmfCh/DEBUG_GCC5/FV/OVMF.fd \
     --cpus boot=1 \
     --memory size=1G \
@@ -81,6 +83,36 @@ firmware:
     --serial file=/tmp/ch_serial \
     --console tty
 ```
+
+### Booting with packaged Intel TDX OVMF on a current KVM host
+
+Packaged `OVMF.inteltdx.fd` images may store the TDVF descriptor offset in
+OVMF's reset-vector GUID table rather than at the historical EOF-minus-0x20
+pointer. This VMM supports both layouts; do not modify the packaged firmware.
+Current KVM also requires guest_memfd-backed private memory, vCPU-fd TD memory
+initialization, MapGPA private/shared conversions, and the SEPT #VE disable TD
+attribute for the Ubuntu 24.04 TDX guest kernel.
+
+This VMM's qcow2 reader rejects compressed clusters. Convert a **copy** to raw
+storage and attach the copy writable for UEFI and Linux boot; the conversion
+can consume roughly the image's full allocated size. For example:
+
+```bash
+qemu-img convert -p -O raw -S 4k /path/to/tdx-guest.qcow2 /path/to/disposable.raw
+./target/debug/cube-hypervisor \
+    --platform tdx=on \
+    --firmware /usr/share/edk2/ovmf/OVMF.inteltdx.fd \
+    --cpus boot=1 \
+    --memory size=1G \
+    --disk path=/path/to/disposable.raw \
+    --serial file=/tmp/tdx-serial \
+    --console file=/tmp/tdx-console
+```
+
+On the tested TDX host, the serial log showed `tdx: Guest detected`,
+`Memory Encryption Features active: Intel TDX`, and an Ubuntu login prompt.
+The original compressed qcow2 image was not modified. Attaching the raw copy
+read-only did not reach its EFI fallback bootloader in this setup.
 
 ### TDShim
 
@@ -96,23 +128,31 @@ The appropriate kernel boot options must be provided through the `--cmdline`
 option as well.
 
 ```bash
-./cloud-hypervisor \
-    --platform tdx=on
+./target/debug/cube-hypervisor \
+    --platform tdx=on \
     --firmware tdshim \
     --kernel bzImage \
-    --cmdline "root=/dev/vda3 console=hvc0 rw"
+    --cmdline "root=/dev/vda3 console=hvc0 rw" \
     --cpus boot=1 \
     --memory size=1G \
     --disk path=tdx_guest_img
 ```
 
+This td-shim path has **not** been hardware-verified here. The loader requires
+a version-1 TDVF metadata table with a TD_HOB section and uses an external
+bzImage and command line for Payload/PayloadParam sections. It does not yet
+implement every current td-shim metadata profile (including PAGE.AUG and
+embedded payload handling); inspect the actual firmware sections before
+trying this path.
+
 ### Guest kernel limitations
 
-#### Serial ports disabled
+#### Serial ports in older guest images
 
-The latest guest kernel that can be found in the latest image
-`td-guest-rhel8.5.raw` disabled the support for serial ports. This means adding
-`console=ttyS0` will have no effect and will not print any log from the guest.
+The historical `td-guest-rhel8.5.raw` guest kernel disabled serial-port support,
+so `console=ttyS0` had no effect for that image. The Ubuntu 24.04 TDX guest
+used in the current KVM test printed a login prompt on both `ttyS0` and
+`hvc0`.
 
 #### PCI hotplug through ACPI
 

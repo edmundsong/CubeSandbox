@@ -260,6 +260,8 @@ pub enum VmExit {
     Hyperv,
     #[cfg(feature = "tdx")]
     Tdx,
+    #[cfg(feature = "tdx")]
+    TdxHypercall,
     #[cfg(feature = "kvm")]
     Debug,
 }
@@ -412,6 +414,11 @@ pub trait Vcpu: Send + Sync {
     ///
     #[cfg(feature = "tdx")]
     fn tdx_init(&self, _hob_address: u64) -> Result<()> {
+        unimplemented!()
+    }
+    /// Handle a TDVMCALL<MapGPA> forwarded as KVM_EXIT_HYPERCALL.
+    #[cfg(feature = "tdx")]
+    fn handle_tdx_hypercall(&self) -> Result<()> {
         unimplemented!()
     }
     ///
