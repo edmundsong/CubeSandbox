@@ -2038,8 +2038,10 @@ impl Vm {
             }
         }
 
-        // Generate HOB
-        let mut hob = TdHob::start(hob_offset.unwrap());
+        // Generate HOB. Keep this fallible even though the parser requires
+        // TD_HOB, so callers cannot panic on a malformed section list.
+        let hob_address = hob_offset.ok_or(Error::ParseTdvf(TdvfError::MissingTdvfHob))?;
+        let mut hob = TdHob::start(hob_address);
 
         let mut sorted_sections = sections.to_vec();
         sorted_sections.retain(|section| {
@@ -2082,7 +2084,7 @@ impl Vm {
 
         hob.finish(&mem).map_err(Error::PopulateHob)?;
 
-        Ok(hob_offset)
+        Ok(Some(hob_address))
     }
 
     #[cfg(feature = "tdx")]

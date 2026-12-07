@@ -29,6 +29,8 @@ pub enum TdvfError {
     InvalidSectionType(u32),
     #[error("Invalid TDVF section bounds or alignment")]
     InvalidSection,
+    #[error("TDVF metadata does not contain a TD_HOB section")]
+    MissingTdvfHob,
     #[error("Failed to write HOB details to guest memory: {0}")]
     GuestMemoryWriteHob(#[source] GuestMemoryError),
 }
@@ -220,11 +222,19 @@ pub fn parse_tdvf_sections(file: &mut File) -> Result<Vec<TdvfSection>, TdvfErro
             || section.size < u64::from(section.data_size)
             || section.address % 4096 != 0
             || section.size % 4096 != 0
+            || section.address.checked_add(section.size).is_none()
             || u64::from(section.data_offset) + u64::from(section.data_size) > file_size
         {
             return Err(TdvfError::InvalidSection);
         }
         sections.push(section);
+    }
+
+    if !sections
+        .iter()
+        .any(|section| matches!(section.r#type, TdvfSectionType::TdHob))
+    {
+        return Err(TdvfError::MissingTdvfHob);
     }
 
     Ok(sections)
@@ -553,15 +563,19 @@ mod tests {
         let mut bytes = vec![0u8; 8192];
         let offset = 0x400;
         bytes[offset..offset + 4].copy_from_slice(b"TDVF");
-        bytes[offset + 4..offset + 8].copy_from_slice(&48u32.to_le_bytes());
+        bytes[offset + 4..offset + 8].copy_from_slice(&80u32.to_le_bytes());
         bytes[offset + 8..offset + 12].copy_from_slice(&1u32.to_le_bytes());
-        bytes[offset + 12..offset + 16].copy_from_slice(&1u32.to_le_bytes());
+        bytes[offset + 12..offset + 16].copy_from_slice(&2u32.to_le_bytes());
         let section = offset + 16;
         bytes[section..section + 4].copy_from_slice(&0x100u32.to_le_bytes());
         bytes[section + 4..section + 8].copy_from_slice(&0x1000u32.to_le_bytes());
         bytes[section + 8..section + 16].copy_from_slice(&0x100000u64.to_le_bytes());
         bytes[section + 16..section + 24].copy_from_slice(&0x1000u64.to_le_bytes());
         bytes[section + 28..section + 32].copy_from_slice(&1u32.to_le_bytes());
+        let hob = section + 32;
+        bytes[hob + 8..hob + 16].copy_from_slice(&0x200000u64.to_le_bytes());
+        bytes[hob + 16..hob + 24].copy_from_slice(&0x1000u64.to_le_bytes());
+        bytes[hob + 24..hob + 28].copy_from_slice(&2u32.to_le_bytes());
 
         let len = bytes.len();
         if ovmf_table {
@@ -596,7 +610,7 @@ mod tests {
     fn parse_legacy_tdvf_offset() {
         let mut f = fixture_file(&tdvf_fixture(false));
         let sections = parse_tdvf_sections(&mut f).unwrap();
-        assert_eq!(sections.len(), 1);
+        assert_eq!(sections.len(), 2);
         let address = sections[0].address;
         assert_eq!(address, 0x100000);
     }
@@ -605,7 +619,7 @@ mod tests {
     fn parse_ovmf_guid_table_offset() {
         let mut f = fixture_file(&tdvf_fixture(true));
         let sections = parse_tdvf_sections(&mut f).unwrap();
-        assert_eq!(sections.len(), 1);
+        assert_eq!(sections.len(), 2);
         assert!(matches!(sections[0].r#type, TdvfSectionType::Bfv));
     }
 
@@ -617,6 +631,41 @@ mod tests {
         assert!(matches!(
             parse_tdvf_sections(&mut f),
             Err(TdvfError::InvalidSectionType(7))
+        ));
+    }
+
+    #[test]
+    fn reject_missing_hob_section() {
+        let mut bytes = tdvf_fixture(true);
+        let hob_kind = 0x400 + 16 + 32 + 24;
+        bytes[hob_kind..hob_kind + 4].copy_from_slice(&3u32.to_le_bytes());
+        let mut f = fixture_file(&bytes);
+        assert!(matches!(
+            parse_tdvf_sections(&mut f),
+            Err(TdvfError::MissingTdvfHob)
+        ));
+    }
+
+    #[test]
+    fn reject_overflowing_section_address() {
+        let mut bytes = tdvf_fixture(true);
+        bytes[0x400 + 16 + 8..0x400 + 16 + 16].copy_from_slice(&(u64::MAX - 0xfff).to_le_bytes());
+        let mut f = fixture_file(&bytes);
+        assert!(matches!(
+            parse_tdvf_sections(&mut f),
+            Err(TdvfError::InvalidSection)
+        ));
+    }
+
+    #[test]
+    fn reject_invalid_ovmf_table_size() {
+        let mut bytes = tdvf_fixture(true);
+        let len = bytes.len();
+        bytes[len - 50..len - 48].copy_from_slice(&17u16.to_le_bytes());
+        let mut f = fixture_file(&bytes);
+        assert!(matches!(
+            parse_tdvf_sections(&mut f),
+            Err(TdvfError::InvalidOvmfTable)
         ));
     }
 

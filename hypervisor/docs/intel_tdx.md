@@ -114,6 +114,16 @@ On the tested TDX host, the serial log showed `tdx: Guest detected`,
 The original compressed qcow2 image was not modified. Attaching the raw copy
 read-only did not reach its EFI fallback bootloader in this setup.
 
+To test the enforced seccomp filter as well, use the bounded smoke test with a
+**disposable** raw image:
+
+```bash
+./scripts/test-tdx-boot.sh --seccomp --image /path/to/disposable.raw --seconds 60
+```
+
+This test stops the VM at its deadline; repeated forced stops can leave the
+writable guest filesystem needing repair. Keep the original qcow2 untouched.
+
 ### TDShim
 
 This is a lightweight version of the TDVF, written in Rust and designed for

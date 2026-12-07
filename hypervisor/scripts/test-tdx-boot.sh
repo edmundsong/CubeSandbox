@@ -8,9 +8,10 @@ IMAGE="${TDX_IMAGE:-/tmp/tdx-guest-uncompressed.raw}"
 SECONDS_TO_RUN="${TDX_SECONDS:-60}"
 LOG_DIR="${TDX_LOG_DIR:-}"
 BUILD=1
+SECCOMP=0
 
 usage() {
-    printf 'Usage: %s [--firmware FILE] [--image RAW_FILE] [--seconds N] [--log-dir DIR] [--no-build]\n' "$0"
+    printf 'Usage: %s [--firmware FILE] [--image RAW_FILE] [--seconds N] [--log-dir DIR] [--no-build] [--seccomp]\n' "$0"
     printf '\nBoots a TDVF guest for a bounded time and checks for Intel TDX and a login prompt.\n'
     printf 'The raw disk is opened WRITABLE. Use a disposable copy, not your original image.\n'
     printf 'Defaults: firmware=%s, image=%s, seconds=%s\n' "$FIRMWARE" "$IMAGE" "$SECONDS_TO_RUN"
@@ -34,6 +35,7 @@ while (($#)); do
             shift 2
             ;;
         --no-build) BUILD=0; shift ;;
+        --seccomp) SECCOMP=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) die "unknown option: $1" ;;
     esac
@@ -78,10 +80,15 @@ if ((BUILD)); then
     fi
 fi
 [[ -x "$ROOT/target/debug/cube-hypervisor" ]] || die 'cube-hypervisor binary is missing'
+SECCOMP_ARGS=()
+if ((SECCOMP)); then
+    SECCOMP_ARGS=(--seccomp true --coredump limit=0)
+fi
 
 printf 'Firmware: %s\nWritable test copy: %s\nLogs: %s\n' "$FIRMWARE" "$IMAGE" "$LOG_DIR"
 printf 'Starting a %s-second bounded boot test...\n' "$SECONDS_TO_RUN"
 VM_STATUS="$(python3 - "$SECONDS_TO_RUN" "$FIRMWARE_LOG" "$ROOT/target/debug/cube-hypervisor" \
+    "${SECCOMP_ARGS[@]}" \
     --log-file "$VMM_LOG" \
     --platform tdx=on \
     --firmware "$FIRMWARE" \
@@ -122,6 +129,10 @@ PY
 )"
 
 printf 'VMM exit status: %s (124 means the bounded test stopped a running guest)\n' "$VM_STATUS"
+case "$VM_STATUS" in
+    0|124) ;;
+    *) die "VMM exited abnormally (status $VM_STATUS); inspect $VMM_LOG and $FIRMWARE_LOG" ;;
+esac
 if grep -Fq 'tdx: Guest detected' "$SERIAL_LOG" && \
    grep -Fq 'Memory Encryption Features active: Intel TDX' "$SERIAL_LOG" && \
    { grep -Fq 'login:' "$SERIAL_LOG" || grep -Fq 'login:' "$CONSOLE_LOG"; }; then
