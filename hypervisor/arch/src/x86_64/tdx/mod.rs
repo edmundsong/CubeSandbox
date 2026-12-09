@@ -19,12 +19,24 @@ pub enum TdvfError {
     InvalidDescriptorSize,
     #[error("Invalid descriptor version")]
     InvalidDescriptorVersion,
+    #[error("Invalid TDVF descriptor offset")]
+    InvalidDescriptorOffset,
+    #[error("Invalid OVMF GUID table")]
+    InvalidOvmfTable,
+    #[error("TDVF metadata offset is missing from the OVMF GUID table")]
+    MissingTdvfMetadata,
+    #[error("Invalid TDVF section type {0}")]
+    InvalidSectionType(u32),
+    #[error("Invalid TDVF section bounds or alignment")]
+    InvalidSection,
+    #[error("TDVF metadata does not contain a TD_HOB section")]
+    MissingTdvfHob,
     #[error("Failed to write HOB details to guest memory: {0}")]
     GuestMemoryWriteHob(#[source] GuestMemoryError),
 }
 
 // TDVF_DESCRIPTOR
-#[repr(packed)]
+#[repr(C, packed)]
 #[derive(Default)]
 pub struct TdvfDescriptor {
     signature: [u8; 4],
@@ -34,7 +46,7 @@ pub struct TdvfDescriptor {
 }
 
 // TDVF_SECTION
-#[repr(packed)]
+#[repr(C, packed)]
 #[derive(Clone, Copy, Default, Debug)]
 pub struct TdvfSection {
     pub data_offset: u32,
@@ -64,17 +76,89 @@ impl Default for TdvfSectionType {
     }
 }
 
-pub fn parse_tdvf_sections(file: &mut File) -> Result<Vec<TdvfSection>, TdvfError> {
-    // The 32-bit offset to the TDVF metadata is located 32 bytes from
-    // the end of the file.
-    // See "TDVF Metadata Pointer" in "TDX Virtual Firmware Design Guide
-    file.seek(SeekFrom::End(-0x20))
-        .map_err(TdvfError::ReadDescriptorOffset)?;
+// UEFI GUID bytes are stored in little-endian field order in the OVMF table.
+const OVMF_TABLE_FOOTER_GUID: [u8; 16] = [
+    0xde, 0x82, 0xb5, 0x96, 0xb2, 0x1f, 0xf7, 0x45, 0xba, 0xea, 0xa3, 0x66, 0xc5, 0x5a, 0x08, 0x2d,
+];
+const TDX_METADATA_OFFSET_GUID: [u8; 16] = [
+    0x35, 0x65, 0x7a, 0xe4, 0x4a, 0x98, 0x98, 0x47, 0x86, 0x5e, 0x46, 0x85, 0xa7, 0xbf, 0x8e, 0xc2,
+];
 
-    let mut descriptor_offset: [u8; 4] = [0; 4];
-    file.read_exact(&mut descriptor_offset)
+fn tdvf_descriptor_offset(file: &mut File, file_size: u64) -> Result<u64, TdvfError> {
+    if file_size < 0x20 {
+        return Err(TdvfError::InvalidDescriptorOffset);
+    }
+
+    // Modern OVMF exposes the TDVF metadata offset through its reset-vector
+    // GUID table. The value is relative to the end of the firmware image.
+    if file_size >= 50 {
+        file.seek(SeekFrom::Start(file_size - 48))
+            .map_err(TdvfError::ReadDescriptorOffset)?;
+        let mut footer = [0; 16];
+        file.read_exact(&mut footer)
+            .map_err(TdvfError::ReadDescriptorOffset)?;
+        if footer == OVMF_TABLE_FOOTER_GUID {
+            file.seek(SeekFrom::Start(file_size - 50))
+                .map_err(TdvfError::ReadDescriptorOffset)?;
+            let mut size = [0; 2];
+            file.read_exact(&mut size)
+                .map_err(TdvfError::ReadDescriptorOffset)?;
+            let table_size = u16::from_le_bytes(size) as u64;
+            if table_size < 18 || table_size - 18 > file_size - 50 {
+                return Err(TdvfError::InvalidOvmfTable);
+            }
+            let mut table = vec![0; (table_size - 18) as usize];
+            file.seek(SeekFrom::Start(file_size - 50 - table.len() as u64))
+                .map_err(TdvfError::ReadDescriptorOffset)?;
+            file.read_exact(&mut table)
+                .map_err(TdvfError::ReadDescriptorOffset)?;
+
+            // Entries are packed as [data][u16 length][GUID] and traversed
+            // backwards from the table footer, as in QEMU's OVMF parser.
+            let mut end = table.len();
+            while end >= 18 {
+                let entry_size = u16::from_le_bytes([table[end - 18], table[end - 17]]) as usize;
+                if entry_size < 18 || entry_size > end {
+                    return Err(TdvfError::InvalidOvmfTable);
+                }
+                let start = end - entry_size;
+                if table[end - 16..end] == TDX_METADATA_OFFSET_GUID {
+                    if entry_size != 22 {
+                        return Err(TdvfError::InvalidOvmfTable);
+                    }
+                    let relative_offset =
+                        u32::from_le_bytes(table[start..start + 4].try_into().unwrap()) as u64;
+                    let offset = file_size
+                        .checked_sub(relative_offset)
+                        .ok_or(TdvfError::InvalidDescriptorOffset)?;
+                    if offset > file_size - 16 {
+                        return Err(TdvfError::InvalidDescriptorOffset);
+                    }
+                    return Ok(offset);
+                }
+                end = start;
+            }
+            return Err(TdvfError::MissingTdvfMetadata);
+        }
+    }
+
+    // Legacy TDVF images placed an absolute 32-bit metadata offset directly
+    // 32 bytes from the end of the image. Keep supporting those images.
+    file.seek(SeekFrom::Start(file_size - 0x20))
         .map_err(TdvfError::ReadDescriptorOffset)?;
-    let descriptor_offset = u32::from_le_bytes(descriptor_offset) as u64;
+    let mut offset = [0; 4];
+    file.read_exact(&mut offset)
+        .map_err(TdvfError::ReadDescriptorOffset)?;
+    let offset = u32::from_le_bytes(offset) as u64;
+    if offset > file_size - 16 {
+        return Err(TdvfError::InvalidDescriptorOffset);
+    }
+    Ok(offset)
+}
+
+pub fn parse_tdvf_sections(file: &mut File) -> Result<Vec<TdvfSection>, TdvfError> {
+    let file_size = file.metadata().map_err(TdvfError::ReadDescriptor)?.len();
+    let descriptor_offset = tdvf_descriptor_offset(file, file_size)?;
 
     file.seek(SeekFrom::Start(descriptor_offset))
         .map_err(TdvfError::ReadDescriptor)?;
@@ -93,9 +177,13 @@ pub fn parse_tdvf_sections(file: &mut File) -> Result<Vec<TdvfSection>, TdvfErro
         return Err(TdvfError::InvalidDescriptorSignature);
     }
 
-    if descriptor.length as usize
-        != std::mem::size_of::<TdvfDescriptor>()
-            + std::mem::size_of::<TdvfSection>() * descriptor.num_sections as usize
+    let expected_size = u64::from(descriptor.num_sections)
+        .checked_mul(std::mem::size_of::<TdvfSection>() as u64)
+        .and_then(|size| size.checked_add(std::mem::size_of::<TdvfDescriptor>() as u64))
+        .ok_or(TdvfError::InvalidDescriptorSize)?;
+    if descriptor.num_sections == 0
+        || u64::from(descriptor.length) != expected_size
+        || expected_size > file_size - descriptor_offset
     {
         return Err(TdvfError::InvalidDescriptorSize);
     }
@@ -104,17 +192,50 @@ pub fn parse_tdvf_sections(file: &mut File) -> Result<Vec<TdvfSection>, TdvfErro
         return Err(TdvfError::InvalidDescriptorVersion);
     }
 
-    let mut sections = Vec::new();
-    sections.resize_with(descriptor.num_sections as usize, TdvfSection::default);
+    let mut sections = Vec::with_capacity(descriptor.num_sections as usize);
+    for _ in 0..descriptor.num_sections {
+        // Decode bytes rather than reading directly into a Rust enum: an
+        // unknown on-disk discriminant must not create an invalid enum value.
+        let mut raw = [0u8; 32];
+        file.read_exact(&mut raw)
+            .map_err(TdvfError::ReadDescriptor)?;
+        let kind = u32::from_le_bytes(raw[24..28].try_into().unwrap());
+        let section = TdvfSection {
+            data_offset: u32::from_le_bytes(raw[0..4].try_into().unwrap()),
+            data_size: u32::from_le_bytes(raw[4..8].try_into().unwrap()),
+            address: u64::from_le_bytes(raw[8..16].try_into().unwrap()),
+            size: u64::from_le_bytes(raw[16..24].try_into().unwrap()),
+            r#type: match kind {
+                0 => TdvfSectionType::Bfv,
+                1 => TdvfSectionType::Cfv,
+                2 => TdvfSectionType::TdHob,
+                3 => TdvfSectionType::TempMem,
+                4 => TdvfSectionType::PermMem,
+                5 => TdvfSectionType::Payload,
+                6 => TdvfSectionType::PayloadParam,
+                0xffff_ffff => TdvfSectionType::Reserved,
+                _ => return Err(TdvfError::InvalidSectionType(kind)),
+            },
+            attributes: u32::from_le_bytes(raw[28..32].try_into().unwrap()),
+        };
+        if section.size == 0
+            || section.size < u64::from(section.data_size)
+            || section.address % 4096 != 0
+            || section.size % 4096 != 0
+            || section.address.checked_add(section.size).is_none()
+            || u64::from(section.data_offset) + u64::from(section.data_size) > file_size
+        {
+            return Err(TdvfError::InvalidSection);
+        }
+        sections.push(section);
+    }
 
-    // Safe as we read exactly the advertised sections
-    file.read_exact(unsafe {
-        std::slice::from_raw_parts_mut(
-            sections.as_mut_ptr() as *mut u8,
-            descriptor.num_sections as usize * std::mem::size_of::<TdvfSection>(),
-        )
-    })
-    .map_err(TdvfError::ReadDescriptor)?;
+    if !sections
+        .iter()
+        .any(|section| matches!(section.r#type, TdvfSectionType::TdHob))
+    {
+        return Err(TdvfError::MissingTdvfHob);
+    }
 
     Ok(sections)
 }
@@ -311,22 +432,19 @@ impl TdHob {
         mem: &GuestMemoryMmap,
         physical_start: u64,
         resource_length: u64,
-        ram: bool,
+        unaccepted: bool,
     ) -> Result<(), TdvfError> {
         self.add_resource(
             mem,
             physical_start,
             resource_length,
-            if ram {
-                0 /* EFI_RESOURCE_SYSTEM_MEMORY */
+            if unaccepted {
+                0x7 /* EFI_RESOURCE_MEMORY_UNACCEPTED */
             } else {
-                0x5 /*EFI_RESOURCE_MEMORY_RESERVED */
+                0 /* EFI_RESOURCE_SYSTEM_MEMORY */
             },
-            /* TODO:
-             * QEMU currently fills it in like this:
-             * EFI_RESOURCE_ATTRIBUTE_PRESENT | EFI_RESOURCE_ATTRIBUTE_INITIALIZED | EFI_RESOURCE_ATTRIBUTE_TESTED
-             * which differs from the spec (due to TDVF implementation issue?)
-             */
+            // Both private and unaccepted TDVF RAM carry PRESENT,
+            // INITIALIZED and TESTED attributes (as in QEMU's TDVF HOB).
             0x7,
         )
     }
@@ -440,6 +558,116 @@ impl TdHob {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tdvf_fixture(ovmf_table: bool) -> Vec<u8> {
+        let mut bytes = vec![0u8; 8192];
+        let offset = 0x400;
+        bytes[offset..offset + 4].copy_from_slice(b"TDVF");
+        bytes[offset + 4..offset + 8].copy_from_slice(&80u32.to_le_bytes());
+        bytes[offset + 8..offset + 12].copy_from_slice(&1u32.to_le_bytes());
+        bytes[offset + 12..offset + 16].copy_from_slice(&2u32.to_le_bytes());
+        let section = offset + 16;
+        bytes[section..section + 4].copy_from_slice(&0x100u32.to_le_bytes());
+        bytes[section + 4..section + 8].copy_from_slice(&0x1000u32.to_le_bytes());
+        bytes[section + 8..section + 16].copy_from_slice(&0x100000u64.to_le_bytes());
+        bytes[section + 16..section + 24].copy_from_slice(&0x1000u64.to_le_bytes());
+        bytes[section + 28..section + 32].copy_from_slice(&1u32.to_le_bytes());
+        let hob = section + 32;
+        bytes[hob + 8..hob + 16].copy_from_slice(&0x200000u64.to_le_bytes());
+        bytes[hob + 16..hob + 24].copy_from_slice(&0x1000u64.to_le_bytes());
+        bytes[hob + 24..hob + 28].copy_from_slice(&2u32.to_le_bytes());
+
+        let len = bytes.len();
+        if ovmf_table {
+            let start = len - 50 - 22;
+            bytes[start..start + 4].copy_from_slice(&((len - offset) as u32).to_le_bytes());
+            bytes[start + 4..start + 6].copy_from_slice(&22u16.to_le_bytes());
+            bytes[start + 6..start + 22].copy_from_slice(&TDX_METADATA_OFFSET_GUID);
+            bytes[len - 50..len - 48].copy_from_slice(&40u16.to_le_bytes());
+            bytes[len - 48..len - 32].copy_from_slice(&OVMF_TABLE_FOOTER_GUID);
+        } else {
+            bytes[len - 32..len - 28].copy_from_slice(&(offset as u32).to_le_bytes());
+        }
+        bytes
+    }
+
+    fn fixture_file(bytes: &[u8]) -> File {
+        let path = std::env::temp_dir().join(format!(
+            "tdvf-parser-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&path, bytes).unwrap();
+        let file = File::open(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        file
+    }
+
+    #[test]
+    fn parse_legacy_tdvf_offset() {
+        let mut f = fixture_file(&tdvf_fixture(false));
+        let sections = parse_tdvf_sections(&mut f).unwrap();
+        assert_eq!(sections.len(), 2);
+        let address = sections[0].address;
+        assert_eq!(address, 0x100000);
+    }
+
+    #[test]
+    fn parse_ovmf_guid_table_offset() {
+        let mut f = fixture_file(&tdvf_fixture(true));
+        let sections = parse_tdvf_sections(&mut f).unwrap();
+        assert_eq!(sections.len(), 2);
+        assert!(matches!(sections[0].r#type, TdvfSectionType::Bfv));
+    }
+
+    #[test]
+    fn reject_invalid_section_type() {
+        let mut bytes = tdvf_fixture(true);
+        bytes[0x400 + 16 + 24..0x400 + 16 + 28].copy_from_slice(&7u32.to_le_bytes());
+        let mut f = fixture_file(&bytes);
+        assert!(matches!(
+            parse_tdvf_sections(&mut f),
+            Err(TdvfError::InvalidSectionType(7))
+        ));
+    }
+
+    #[test]
+    fn reject_missing_hob_section() {
+        let mut bytes = tdvf_fixture(true);
+        let hob_kind = 0x400 + 16 + 32 + 24;
+        bytes[hob_kind..hob_kind + 4].copy_from_slice(&3u32.to_le_bytes());
+        let mut f = fixture_file(&bytes);
+        assert!(matches!(
+            parse_tdvf_sections(&mut f),
+            Err(TdvfError::MissingTdvfHob)
+        ));
+    }
+
+    #[test]
+    fn reject_overflowing_section_address() {
+        let mut bytes = tdvf_fixture(true);
+        bytes[0x400 + 16 + 8..0x400 + 16 + 16].copy_from_slice(&(u64::MAX - 0xfff).to_le_bytes());
+        let mut f = fixture_file(&bytes);
+        assert!(matches!(
+            parse_tdvf_sections(&mut f),
+            Err(TdvfError::InvalidSection)
+        ));
+    }
+
+    #[test]
+    fn reject_invalid_ovmf_table_size() {
+        let mut bytes = tdvf_fixture(true);
+        let len = bytes.len();
+        bytes[len - 50..len - 48].copy_from_slice(&17u16.to_le_bytes());
+        let mut f = fixture_file(&bytes);
+        assert!(matches!(
+            parse_tdvf_sections(&mut f),
+            Err(TdvfError::InvalidOvmfTable)
+        ));
+    }
 
     #[test]
     #[ignore]
