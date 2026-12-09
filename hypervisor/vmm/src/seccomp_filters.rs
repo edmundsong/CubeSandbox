@@ -135,6 +135,14 @@ mod kvm {
     pub const KVM_HAS_DEVICE_ATTR: u64 = 0x4018_aee3;
     pub const KVM_SET_ONE_REG: u64 = 0x4010_aeac;
     pub const KVM_SET_USER_MEMORY_REGION: u64 = 0x4020_ae46;
+    #[cfg(feature = "tdx")]
+    pub const KVM_SET_USER_MEMORY_REGION2: u64 = 0x40a0_ae49;
+    #[cfg(feature = "tdx")]
+    pub const KVM_SET_MEMORY_ATTRIBUTES: u64 = 0x4020_aed2;
+    #[cfg(feature = "tdx")]
+    pub const KVM_CREATE_GUEST_MEMFD: u64 = 0xc040_aed4;
+    #[cfg(feature = "tdx")]
+    pub const KVM_PRE_FAULT_MEMORY: u64 = 0xc040_aed5;
     pub const KVM_IRQFD: u64 = 0x4020_ae76;
     pub const KVM_IOEVENTFD: u64 = 0x4040_ae79;
     pub const KVM_SET_VCPU_EVENTS: u64 = 0x4040_aea0;
@@ -215,6 +223,8 @@ fn create_vmm_ioctl_seccomp_rule_common_kvm() -> Result<Vec<SeccompRule>, Backen
         and![Cond::new(1, ArgLen::Dword, Eq, KVM_CREATE_IRQCHIP,)?],
         and![Cond::new(1, ArgLen::Dword, Eq, KVM_CREATE_VCPU)?],
         and![Cond::new(1, ArgLen::Dword, Eq, KVM_CREATE_VM)?],
+        #[cfg(feature = "tdx")]
+        and![Cond::new(1, ArgLen::Dword, Eq, KVM_CREATE_GUEST_MEMFD)?],
         and![Cond::new(1, ArgLen::Dword, Eq, KVM_ENABLE_CAP)?],
         and![Cond::new(1, ArgLen::Dword, Eq, KVM_GET_API_VERSION,)?],
         and![Cond::new(1, ArgLen::Dword, Eq, KVM_GET_DEVICE_ATTR,)?],
@@ -230,6 +240,8 @@ fn create_vmm_ioctl_seccomp_rule_common_kvm() -> Result<Vec<SeccompRule>, Backen
         and![Cond::new(1, ArgLen::Dword, Eq, KVM_IRQFD)?],
         and![Cond::new(1, ArgLen::Dword, Eq, KVM_RUN)?],
         and![Cond::new(1, ArgLen::Dword, Eq, KVM_MEMORY_ENCRYPT_OP)?],
+        #[cfg(feature = "tdx")]
+        and![Cond::new(1, ArgLen::Dword, Eq, KVM_PRE_FAULT_MEMORY)?],
         and![Cond::new(1, ArgLen::Dword, Eq, KVM_SET_DEVICE_ATTR,)?],
         and![Cond::new(1, ArgLen::Dword, Eq, KVM_HAS_DEVICE_ATTR,)?],
         and![Cond::new(1, ArgLen::Dword, Eq, KVM_SET_GSI_ROUTING)?],
@@ -237,6 +249,15 @@ fn create_vmm_ioctl_seccomp_rule_common_kvm() -> Result<Vec<SeccompRule>, Backen
         and![Cond::new(1, ArgLen::Dword, Eq, KVM_SET_ONE_REG)?],
         and![Cond::new(1, ArgLen::Dword, Eq, KVM_SET_REGS)?],
         and![Cond::new(1, ArgLen::Dword, Eq, KVM_SET_USER_MEMORY_REGION,)?],
+        #[cfg(feature = "tdx")]
+        and![Cond::new(
+            1,
+            ArgLen::Dword,
+            Eq,
+            KVM_SET_USER_MEMORY_REGION2
+        )?],
+        #[cfg(feature = "tdx")]
+        and![Cond::new(1, ArgLen::Dword, Eq, KVM_SET_MEMORY_ATTRIBUTES)?],
         and![Cond::new(1, ArgLen::Dword, Eq, KVM_SET_VCPU_EVENTS,)?],
     ])
 }
@@ -447,6 +468,10 @@ fn signal_handler_thread_rules() -> Result<Vec<(i64, Vec<SeccompRule>)>, Backend
     Ok(vec![
         (libc::SYS_brk, vec![]),
         (libc::SYS_close, vec![]),
+        (
+            libc::SYS_fcntl,
+            or![and![Cond::new(1, ArgLen::Dword, Eq, libc::F_GETFD as u64)?]],
+        ),
         (libc::SYS_exit, vec![]),
         (libc::SYS_exit_group, vec![]),
         (libc::SYS_futex, vec![]),
@@ -706,6 +731,8 @@ fn create_vcpu_ioctl_seccomp_rule_kvm() -> Result<Vec<SeccompRule>, BackendError
         and![Cond::new(1, ArgLen::Dword, Eq, KVM_SET_DEVICE_ATTR,)?],
         and![Cond::new(1, ArgLen::Dword, Eq, KVM_SET_GSI_ROUTING,)?],
         and![Cond::new(1, ArgLen::Dword, Eq, KVM_SET_USER_MEMORY_REGION,)?],
+        #[cfg(feature = "tdx")]
+        and![Cond::new(1, ArgLen::Dword, Eq, KVM_SET_MEMORY_ATTRIBUTES)?],
         and![Cond::new(1, ArgLen::Dword, Eq, KVM_RUN,)?],
     ])
 }
@@ -774,6 +801,21 @@ fn vcpu_thread_rules(
         (libc::SYS_dup, vec![]),
         (libc::SYS_exit, vec![]),
         (libc::SYS_epoll_ctl, vec![]),
+        #[cfg(all(feature = "tdx", target_arch = "x86_64"))]
+        (
+            libc::SYS_fcntl,
+            or![and![Cond::new(1, ArgLen::Dword, Eq, libc::F_GETFD as u64)?]],
+        ),
+        #[cfg(all(feature = "tdx", target_arch = "x86_64"))]
+        (
+            libc::SYS_fallocate,
+            or![and![Cond::new(
+                1,
+                ArgLen::Dword,
+                Eq,
+                (libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE) as u64
+            )?]],
+        ),
         (libc::SYS_fstat, vec![]),
         (libc::SYS_futex, vec![]),
         (libc::SYS_getrandom, vec![]),
@@ -954,6 +996,11 @@ pub fn get_seccomp_filter(
 #[cfg(all(test, target_os = "linux", feature = "kvm"))]
 mod tests {
     use super::{get_seccomp_filter, Thread};
+    #[cfg(feature = "tdx")]
+    use super::{
+        KVM_CREATE_GUEST_MEMFD, KVM_PRE_FAULT_MEMORY, KVM_SET_MEMORY_ATTRIBUTES,
+        KVM_SET_USER_MEMORY_REGION2,
+    };
     use hypervisor::HypervisorType;
     use seccompiler::{apply_filter, SeccompAction};
     use std::os::unix::io::AsRawFd;
@@ -961,6 +1008,74 @@ mod tests {
     use virtio_devices::seccomp_filters::{
         get_seccomp_filter as get_virtio_filter, Thread as VirtioThread,
     };
+
+    #[cfg(feature = "tdx")]
+    fn assert_tdx_filter_allows(thread: Thread, requests: &[u64], punch_hole: bool) {
+        let (socket, _peer) = UnixStream::pair().unwrap();
+        let filter = get_seccomp_filter(&SeccompAction::Trap, thread, HypervisorType::Kvm).unwrap();
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed: {}", std::io::Error::last_os_error());
+
+        if pid == 0 {
+            if apply_filter(&filter).is_err() {
+                unsafe { libc::syscall(libc::SYS_exit, 3) };
+            }
+            // These are KVM ioctls on a non-KVM fd; ENOTTY is fine. A
+            // seccomp denial instead terminates the child with SIGSYS.
+            for &request in requests {
+                unsafe {
+                    libc::syscall(
+                        libc::SYS_ioctl,
+                        socket.as_raw_fd(),
+                        request as libc::c_ulong,
+                        0usize,
+                    );
+                }
+            }
+            if punch_hole {
+                unsafe {
+                    libc::syscall(
+                        libc::SYS_fallocate,
+                        socket.as_raw_fd(),
+                        libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                        0i64,
+                        4096i64,
+                    );
+                    libc::syscall(libc::SYS_fcntl, socket.as_raw_fd(), libc::F_GETFD);
+                }
+            }
+            unsafe { libc::syscall(libc::SYS_exit, 0) };
+            unreachable!();
+        }
+
+        let mut status = 0;
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+        assert!(
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+            "TDX seccomp filter rejected an expected operation: wait status {status:#x}"
+        );
+    }
+
+    #[cfg(feature = "tdx")]
+    #[test]
+    fn tdx_vmm_filter_allows_private_memory_ioctls() {
+        assert_tdx_filter_allows(
+            Thread::Vmm,
+            &[
+                KVM_CREATE_GUEST_MEMFD,
+                KVM_SET_USER_MEMORY_REGION2,
+                KVM_SET_MEMORY_ATTRIBUTES,
+                KVM_PRE_FAULT_MEMORY,
+            ],
+            false,
+        );
+    }
+
+    #[cfg(feature = "tdx")]
+    #[test]
+    fn tdx_vcpu_filter_allows_memory_conversion() {
+        assert_tdx_filter_allows(Thread::Vcpu, &[KVM_SET_MEMORY_ATTRIBUTES], true);
+    }
 
     #[test]
     fn strict_vmm_parent_filter_allows_vsock_peer_credentials() {

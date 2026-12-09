@@ -81,9 +81,16 @@ fn virtio_balloon_thread_rules() -> Vec<(i64, Vec<SeccompRule>)> {
     vec![(libc::SYS_fallocate, vec![])]
 }
 
+fn create_getfd_seccomp_rule() -> Vec<SeccompRule> {
+    or![and![
+        Cond::new(1, ArgLen::Dword, Eq, libc::F_GETFD as u64).unwrap()
+    ]]
+}
+
 fn virtio_block_thread_rules() -> Vec<(i64, Vec<SeccompRule>)> {
     vec![
         (libc::SYS_fallocate, vec![]),
+        (libc::SYS_fcntl, create_getfd_seccomp_rule()),
         (libc::SYS_fdatasync, vec![]),
         (libc::SYS_fsync, vec![]),
         (libc::SYS_ftruncate, vec![]),
@@ -152,6 +159,7 @@ fn virtio_pmem_thread_rules() -> Vec<(i64, Vec<SeccompRule>)> {
 
 fn virtio_rng_thread_rules() -> Vec<(i64, Vec<SeccompRule>)> {
     vec![
+        (libc::SYS_fcntl, create_getfd_seccomp_rule()),
         (libc::SYS_prctl, vec![]),
         (libc::SYS_sched_getaffinity, vec![]),
         (libc::SYS_set_robust_list, vec![]),
@@ -238,6 +246,14 @@ fn virtio_vsock_thread_rules() -> Vec<(i64, Vec<SeccompRule>)> {
         (libc::SYS_recvfrom, vec![]),
         // recv_with_fd() receives passfd commands and SCM_RIGHTS.
         (libc::SYS_recvmsg, create_vsock_recvmsg_seccomp_rule()),
+        (
+            libc::SYS_sendto,
+            vec![and![
+                Cond::new(3, ArgLen::Dword, Eq, libc::MSG_NOSIGNAL as u64).unwrap(),
+                Cond::new(4, ArgLen::Qword, Eq, 0).unwrap(),
+                Cond::new(5, ArgLen::Dword, Eq, 0).unwrap()
+            ]],
+        ),
         (libc::SYS_socket, vec![]),
     ]
 }
@@ -539,7 +555,40 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn strict_vsock_filter_allows_peer_credentials() {
+    fn strict_block_and_rng_filters_allow_fcntl_getfd() {
+        for thread in [Thread::VirtioBlock, Thread::VirtioRng] {
+            assert_getfd_allowed(thread);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn assert_getfd_allowed(thread: Thread) {
+        let (socket, _peer) = UnixStream::pair().unwrap();
+        let filter = get_seccomp_filter(&SeccompAction::Trap, thread).unwrap();
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed: {}", std::io::Error::last_os_error());
+
+        if pid == 0 {
+            if apply_filter(&filter).is_err() {
+                unsafe { libc::syscall(libc::SYS_exit, 3) };
+            }
+            let result =
+                unsafe { libc::syscall(libc::SYS_fcntl, socket.as_raw_fd(), libc::F_GETFD) };
+            unsafe { libc::syscall(libc::SYS_exit, if result >= 0 { 0 } else { 2 }) };
+            unreachable!();
+        }
+
+        let mut status = 0;
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+        assert!(
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+            "strict device filter rejected fcntl(F_GETFD): wait status {status:#x}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn strict_vsock_filter_allows_peer_credentials_and_reply() {
         let (socket, _peer) = UnixStream::pair().unwrap();
         let filter = get_seccomp_filter(&SeccompAction::Trap, Thread::VirtioVsock).unwrap();
         let pid = unsafe { libc::fork() };
@@ -560,7 +609,15 @@ mod tests {
                     &mut length,
                 )
             };
-            let exit_code = if result == 0 { 0 } else { 2 };
+            let sent = unsafe {
+                libc::send(
+                    socket.as_raw_fd(),
+                    b"OK\n".as_ptr().cast(),
+                    3,
+                    libc::MSG_NOSIGNAL,
+                )
+            };
+            let exit_code = if result == 0 && sent == 3 { 0 } else { 2 };
             unsafe {
                 libc::syscall(libc::SYS_exit, exit_code);
             }

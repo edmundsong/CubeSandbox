@@ -1108,8 +1108,20 @@ impl PciDevice for VirtioPciDevice {
             o if (NOTIFICATION_BAR_OFFSET..NOTIFICATION_BAR_OFFSET + NOTIFICATION_SIZE)
                 .contains(&o) =>
             {
-                // Handled with ioeventfds.
-                error!("Unexpected write to notification BAR: offset = 0x{:x}", o);
+                let offset = o - NOTIFICATION_BAR_OFFSET;
+                let stride = u64::from(NOTIFY_OFF_MULTIPLIER);
+                if offset % stride != 0 {
+                    return None;
+                }
+                let queue_index = (offset / stride) as usize;
+                if let Some(queue_evt) = self.queue_evts.get(queue_index) {
+                    if let Err(error) = queue_evt.write(1) {
+                        error!(
+                            "Failed notifying queue {} from notification BAR: {}",
+                            queue_index, error
+                        );
+                    }
+                }
             }
             o if (MSIX_TABLE_BAR_OFFSET..MSIX_TABLE_BAR_OFFSET + MSIX_TABLE_SIZE).contains(&o) => {
                 if let Some(msix_config) = &self.msix_config {
