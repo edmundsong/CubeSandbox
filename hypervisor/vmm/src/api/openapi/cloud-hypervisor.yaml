@@ -689,6 +689,14 @@ components:
         tdx:
           type: boolean
           default: false
+        tdx_prefault_memory:
+          type: boolean
+          default: false
+          description: Prefault unaccepted guest RAM after TDX finalization.
+        tdx_prefault_memory_size:
+          type: integer
+          minimum: 0
+          description: Byte limit when prefaulting is enabled. Omit for 512 MiB or set to 0 for all unaccepted RAM.
 
     MemoryZoneConfig:
       required:

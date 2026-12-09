@@ -69,8 +69,12 @@ use std::io::Write;
 #[cfg(feature = "guest_debug")]
 use std::mem::size_of;
 use std::os::unix::thread::JoinHandleExt;
+#[cfg(feature = "tdx")]
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
+#[cfg(feature = "tdx")]
+use std::time;
 use std::{cmp, io, result, thread};
 use thiserror::Error;
 use tracer::trace_scoped;
@@ -382,6 +386,7 @@ impl Vcpu {
         #[cfg(target_arch = "x86_64")] vm_memory: &GuestMemoryAtomic<GuestMemoryMmap>,
         #[cfg(target_arch = "x86_64")] cpuid: Vec<CpuIdEntry>,
         #[cfg(target_arch = "x86_64")] kvm_hyperv: bool,
+        #[cfg(all(feature = "tdx", target_arch = "x86_64"))] tdx_enabled: bool,
     ) -> Result<()> {
         #[cfg(target_arch = "aarch64")]
         {
@@ -398,6 +403,8 @@ impl Vcpu {
             vm_memory,
             cpuid,
             kvm_hyperv,
+            #[cfg(feature = "tdx")]
+            tdx_enabled,
         )
         .map_err(Error::VcpuConfiguration)?;
 
@@ -577,6 +584,8 @@ pub struct CpuManager {
     vcpus: Vec<Arc<Mutex<Vcpu>>>,
     seccomp_action: SeccompAction,
     vm_ops: Arc<dyn VmOps>,
+    #[cfg(feature = "tdx")]
+    tdx_enabled: bool,
     #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
     acpi_address: Option<GuestAddress>,
     proximity_domain_per_cpu: BTreeMap<u8, u32>,
@@ -748,6 +757,18 @@ impl CpuManager {
             .map(|sgx_epc_region| sgx_epc_region.epc_sections().values().cloned().collect());
         #[cfg(target_arch = "x86_64")]
         let cpuid = {
+            // TDX reserves the top bit of the TD GPA width as its shared bit.
+            // The generic 46-bit limit would mark that bit reserved in KVM's
+            // per-vCPU CPUID and reject TDVMCALL<MapGPA> before userspace sees
+            // it. Match QEMU's TDX model: advertise the host CPUID physical
+            // width, even if the configured ordinary-VM limit is lower.
+            #[cfg(feature = "tdx")]
+            let phys_bits = if tdx_enabled {
+                arch::x86_64::get_host_cpu_phys_bits()
+            } else {
+                physical_bits(config.max_phys_bits, hypervisor.hypervisor_type())
+            };
+            #[cfg(not(feature = "tdx"))]
             let phys_bits = physical_bits(config.max_phys_bits, hypervisor.hypervisor_type());
 
             let (vendor_compatible, arch_compatible) = match config.compatible {
@@ -864,6 +885,8 @@ impl CpuManager {
             vcpus: Vec::with_capacity(usize::from(config.max_vcpus)),
             seccomp_action,
             vm_ops,
+            #[cfg(feature = "tdx")]
+            tdx_enabled,
             acpi_address,
             proximity_domain_per_cpu,
             affinity,
@@ -909,6 +932,8 @@ impl CpuManager {
                 &self.vm_memory,
                 self.cpuid.clone(),
                 self.config.kvm_hyperv,
+                #[cfg(feature = "tdx")]
+                self.tdx_enabled,
             )?;
 
             #[cfg(target_arch = "aarch64")]
@@ -1144,6 +1169,15 @@ impl CpuManager {
                                         break;
                                     }
                                     #[cfg(feature = "tdx")]
+                                    VmExit::TdxHypercall => {
+                                        if let Err(e) = vcpu.vcpu.handle_tdx_hypercall() {
+                                            error!("TDX MapGPA failed: {e:?}");
+                                            vcpu_run_interrupted.store(true, Ordering::SeqCst);
+                                            exit_evt.write(1).unwrap();
+                                            break;
+                                        }
+                                    }
+                                    #[cfg(feature = "tdx")]
                                     VmExit::Tdx => {
                                         if let Some(vcpu) = Arc::get_mut(&mut vcpu.vcpu) {
                                             match vcpu.get_tdx_exit_details() {
@@ -1344,6 +1378,94 @@ impl CpuManager {
                 .map_err(Error::InitializeTdx)?;
         }
         Ok(())
+    }
+
+    /// Split `(address, size)` ranges into chunks that do not cross a
+    /// `TDX_PREFAULT_CHUNK_SIZE` boundary.
+    #[cfg(feature = "tdx")]
+    fn tdx_prefault_chunks(ranges: &[(u64, u64)]) -> Vec<(u64, u64)> {
+        /// Size of the chunks handed out to the TDX prefault threads one at a time.
+        /// They are aligned so that two threads never work under the same S-EPT leaf
+        /// page.
+        const TDX_PREFAULT_CHUNK_SIZE: u64 = 64 << 20;
+
+        let mut chunks = Vec::new();
+        for &(start, size) in ranges {
+            let end = start + size;
+            let mut gpa = start;
+            while gpa < end {
+                let next = cmp::min(
+                    end,
+                    (gpa & !(TDX_PREFAULT_CHUNK_SIZE - 1)) + TDX_PREFAULT_CHUNK_SIZE,
+                );
+                chunks.push((gpa, next - gpa));
+                gpa = next;
+            }
+        }
+        chunks
+    }
+
+    /// Map the not-yet-accepted TD RAM `(address, size)` ranges into the
+    /// S-EPT (TDH.MEM.PAGE.AUG) up front, so that the guest's
+    /// TDG.MEM.PAGE.ACCEPT doesn't take an EPT violation exit for every page.
+    /// This is best effort: anything that can't be mapped here is faulted in
+    /// on demand as usual.
+    ///
+    /// `KVM_PRE_FAULT_MEMORY` is a vCPU ioctl, so use one thread per vCPU.
+    #[cfg(feature = "tdx")]
+    pub fn prefault_tdx_memory(&self, ranges: &[(u64, u64)]) {
+        let start = time::Instant::now();
+        let chunks = Self::tdx_prefault_chunks(ranges);
+        let next_chunk = AtomicUsize::new(0);
+        let failed = AtomicBool::new(false);
+
+        let prefault = |vcpu: &Mutex<Vcpu>| {
+            let vcpu = vcpu.lock().unwrap();
+            let (mut done, mut skipped) = (0, 0);
+            while !failed.load(Ordering::Relaxed) {
+                let Some(&(gpa, size)) = chunks.get(next_chunk.fetch_add(1, Ordering::Relaxed))
+                else {
+                    break;
+                };
+                match vcpu.vcpu.tdx_prefault_memory(gpa, size) {
+                    Ok(mapped) => {
+                        done += mapped;
+                        skipped += size - mapped;
+                    }
+                    Err(e) => {
+                        warn!("TDX: {:#}", anyhow::Error::from(e));
+                        failed.store(true, Ordering::Relaxed);
+                    }
+                }
+            }
+            (done, skipped)
+        };
+
+        let (mut done, mut skipped, mut threads) = (0u64, 0u64, 0);
+        thread::scope(|scope| {
+            let handles: Vec<_> = self
+                .vcpus
+                .iter()
+                .filter_map(|vcpu| {
+                    thread::Builder::new()
+                        .name("tdx-prefault".to_string())
+                        .spawn_scoped(scope, || prefault(vcpu))
+                        .inspect_err(|e| warn!("TDX: failed to spawn prefault thread: {e}"))
+                        .ok()
+                })
+                .collect();
+            threads = handles.len();
+            for handle in handles {
+                let (thread_done, thread_skipped) = handle.join().unwrap();
+                done += thread_done;
+                skipped += thread_skipped;
+            }
+        });
+
+        info!(
+            "TDX: prefaulted {done:#x} bytes, skipped {skipped:#x} bytes, {threads} threads, in {} ms",
+            start.elapsed().as_millis()
+        );
     }
 
     pub fn boot_vcpus(&self) -> u8 {
@@ -2845,6 +2967,32 @@ mod tests {
 
         let actual_regs: StandardRegisters = vcpu.get_regs().unwrap();
         assert_eq!(actual_regs, expected_regs);
+    }
+
+    #[cfg(feature = "tdx")]
+    #[test]
+    fn test_tdx_prefault_chunks() {
+        const CHUNK: u64 = 64 << 20;
+
+        assert!(super::CpuManager::tdx_prefault_chunks(&[]).is_empty());
+
+        // Ranges are split at chunk-aligned boundaries, not at offsets
+        // relative to their start.
+        assert_eq!(
+            super::CpuManager::tdx_prefault_chunks(&[
+                (0x1000, 0x2000),
+                (CHUNK - 0x1000, CHUNK + 0x3000),
+                (4 * CHUNK, 2 * CHUNK),
+            ]),
+            vec![
+                (0x1000, 0x2000),
+                (CHUNK - 0x1000, 0x1000),
+                (CHUNK, CHUNK),
+                (2 * CHUNK, 0x2000),
+                (4 * CHUNK, CHUNK),
+                (5 * CHUNK, CHUNK),
+            ]
+        );
     }
 }
 
