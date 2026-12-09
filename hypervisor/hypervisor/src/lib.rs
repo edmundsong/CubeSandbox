@@ -20,6 +20,11 @@
 
 #![allow(clippy::significant_drop_in_scrutinee)]
 
+// Linux UAPI: KVM_X86_TDX_VM from arch/x86/include/uapi/asm/kvm.h.
+// This pinned kvm-bindings version does not export the constant.
+#[cfg(feature = "tdx")]
+pub const KVM_X86_TDX_VM: u64 = 5;
+
 #[macro_use]
 extern crate anyhow;
 #[cfg(target_arch = "x86_64")]

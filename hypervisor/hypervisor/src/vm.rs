@@ -198,6 +198,12 @@ pub enum HypervisorVmError {
     InitializeTdx(#[source] std::io::Error),
     #[cfg(feature = "tdx")]
     ///
+    /// Error setting the APIC bus frequency of a TDX VM
+    ///
+    #[error("Failed to set TDX APIC bus frequency: {0}")]
+    SetTdxApicBusCycles(#[source] std::io::Error),
+    #[cfg(feature = "tdx")]
+    ///
     /// Error finalizing the TDX configuration on the VM
     ///
     #[error("Failed to finalize TDX: {0}")]
@@ -333,6 +339,12 @@ pub trait Vm: Send + Sync + Any {
     /// Finalize the configuration of TDX on this VM
     fn tdx_finalize(&self) -> Result<()> {
         unimplemented!()
+    }
+    #[cfg(feature = "tdx")]
+    /// Whether TD private memory can be prefaulted (see
+    /// `Vcpu::tdx_prefault_memory`)
+    fn tdx_prefault_memory_supported(&self) -> bool {
+        false
     }
     #[cfg(feature = "tdx")]
     /// Initalize a TDX memory region for this VM
