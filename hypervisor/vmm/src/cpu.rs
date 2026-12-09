@@ -382,6 +382,7 @@ impl Vcpu {
         #[cfg(target_arch = "x86_64")] vm_memory: &GuestMemoryAtomic<GuestMemoryMmap>,
         #[cfg(target_arch = "x86_64")] cpuid: Vec<CpuIdEntry>,
         #[cfg(target_arch = "x86_64")] kvm_hyperv: bool,
+        #[cfg(all(feature = "tdx", target_arch = "x86_64"))] tdx_enabled: bool,
     ) -> Result<()> {
         #[cfg(target_arch = "aarch64")]
         {
@@ -398,6 +399,8 @@ impl Vcpu {
             vm_memory,
             cpuid,
             kvm_hyperv,
+            #[cfg(feature = "tdx")]
+            tdx_enabled,
         )
         .map_err(Error::VcpuConfiguration)?;
 
@@ -577,6 +580,8 @@ pub struct CpuManager {
     vcpus: Vec<Arc<Mutex<Vcpu>>>,
     seccomp_action: SeccompAction,
     vm_ops: Arc<dyn VmOps>,
+    #[cfg(feature = "tdx")]
+    tdx_enabled: bool,
     #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
     acpi_address: Option<GuestAddress>,
     proximity_domain_per_cpu: BTreeMap<u8, u32>,
@@ -748,6 +753,18 @@ impl CpuManager {
             .map(|sgx_epc_region| sgx_epc_region.epc_sections().values().cloned().collect());
         #[cfg(target_arch = "x86_64")]
         let cpuid = {
+            // TDX reserves the top bit of the TD GPA width as its shared bit.
+            // The generic 46-bit limit would mark that bit reserved in KVM's
+            // per-vCPU CPUID and reject TDVMCALL<MapGPA> before userspace sees
+            // it. Match QEMU's TDX model: advertise the host CPUID physical
+            // width, even if the configured ordinary-VM limit is lower.
+            #[cfg(feature = "tdx")]
+            let phys_bits = if tdx_enabled {
+                arch::x86_64::get_host_cpu_phys_bits()
+            } else {
+                physical_bits(config.max_phys_bits, hypervisor.hypervisor_type())
+            };
+            #[cfg(not(feature = "tdx"))]
             let phys_bits = physical_bits(config.max_phys_bits, hypervisor.hypervisor_type());
 
             let (vendor_compatible, arch_compatible) = match config.compatible {
@@ -864,6 +881,8 @@ impl CpuManager {
             vcpus: Vec::with_capacity(usize::from(config.max_vcpus)),
             seccomp_action,
             vm_ops,
+            #[cfg(feature = "tdx")]
+            tdx_enabled,
             acpi_address,
             proximity_domain_per_cpu,
             affinity,
@@ -909,6 +928,8 @@ impl CpuManager {
                 &self.vm_memory,
                 self.cpuid.clone(),
                 self.config.kvm_hyperv,
+                #[cfg(feature = "tdx")]
+                self.tdx_enabled,
             )?;
 
             #[cfg(target_arch = "aarch64")]
@@ -1142,6 +1163,15 @@ impl CpuManager {
                                         vcpu_run_interrupted.store(true, Ordering::SeqCst);
                                         exit_evt.write(1).unwrap();
                                         break;
+                                    }
+                                    #[cfg(feature = "tdx")]
+                                    VmExit::TdxHypercall => {
+                                        if let Err(e) = vcpu.vcpu.handle_tdx_hypercall() {
+                                            error!("TDX MapGPA failed: {e:?}");
+                                            vcpu_run_interrupted.store(true, Ordering::SeqCst);
+                                            exit_evt.write(1).unwrap();
+                                            break;
+                                        }
                                     }
                                     #[cfg(feature = "tdx")]
                                     VmExit::Tdx => {

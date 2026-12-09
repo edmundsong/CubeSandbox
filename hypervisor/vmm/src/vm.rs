@@ -61,6 +61,8 @@ use gdbstub_arch::aarch64::reg::AArch64CoreRegs as CoreRegs;
 #[cfg(all(target_arch = "x86_64", feature = "guest_debug"))]
 use gdbstub_arch::x86::reg::X86_64CoreRegs as CoreRegs;
 use hypervisor::HypervisorType;
+#[cfg(feature = "tdx")]
+use hypervisor::KVM_X86_TDX_VM;
 use hypervisor::{HypervisorVmError, VmOps};
 use linux_loader::cmdline::Cmdline;
 #[cfg(feature = "guest_debug")]
@@ -501,6 +503,12 @@ impl VmOps for VmOpsHandler {
 
         if let Err(vm_device::BusError::MissingAddressRange) = self.io_bus.read(port, data) {
             info!("Guest PIO read to unregistered address 0x{:x}", port);
+            // TDX OVMF may probe legacy 8254 PIT ports (0x40..=0x43) when no
+            // PIT device is emulated; return zeroed bytes instead of leaving
+            // the buffer uninitialized.
+            if (0x40..=0x43).contains(&port) {
+                data.fill(0);
+            }
         }
         Ok(())
     }
@@ -973,7 +981,7 @@ impl Vm {
         #[cfg(feature = "tdx")]
         let vm = hypervisor
             .create_vm_with_type(if tdx_enabled {
-                2 // KVM_X86_TDX_VM
+                KVM_X86_TDX_VM
             } else {
                 0 // KVM_X86_LEGACY_VM
             })
@@ -1913,7 +1921,10 @@ impl Vm {
     }
 
     #[cfg(feature = "tdx")]
-    fn populate_tdx_sections(&mut self, sections: &[TdvfSection]) -> Result<Option<u64>> {
+    fn populate_tdx_sections(
+        &mut self,
+        sections: &[TdvfSection],
+    ) -> Result<(Option<u64>, Option<arch::InitramfsConfig>)> {
         use arch::x86_64::tdx::*;
         // Get the memory end *before* we start adding TDVF ram regions
         let boot_guest_memory = self
@@ -1957,6 +1968,54 @@ impl Vm {
         // is safe to copy from the TDVF file into it.
         let guest_memory = self.memory_manager.lock().as_ref().unwrap().guest_memory();
         let mem = guest_memory.memory();
+        let initramfs_config = if let Some(initramfs) = self.initramfs.as_mut() {
+            let size: usize = initramfs
+                .seek(SeekFrom::End(0))
+                .map_err(|_| Error::InitramfsLoad)?
+                .try_into()
+                .map_err(|_| Error::InitramfsLoad)?;
+            if size == 0 {
+                return Err(Error::InitramfsLoad);
+            }
+            let aligned_size = (size as u64)
+                .checked_add(4095)
+                .map(|s| s & !4095)
+                .ok_or(Error::InitramfsLoad)?;
+            let initrd_addr = sections
+                .iter()
+                .find(|s| matches!(s.r#type, TdvfSectionType::Payload))
+                .map_or(0x0a00_0000, |s| {
+                    std::cmp::max(0x0a00_0000, (s.address + s.size + 0x1f_ffff) & !0x1f_ffff)
+                });
+            let address = GuestAddress(initrd_addr);
+            let initrd_end = address
+                .0
+                .checked_add(aligned_size)
+                .ok_or(Error::InitramfsLoad)?;
+            if u32::try_from(size).is_err() || initrd_end > u64::from(u32::MAX) {
+                return Err(Error::InitramfsLoad);
+            }
+            if !boot_guest_memory.address_in_range(address)
+                || !boot_guest_memory.address_in_range(GuestAddress(initrd_end - 1))
+                || sections.iter().any(|s| {
+                    s.address
+                        .checked_add(s.size)
+                        .map_or(true, |s_end| address.0 < s_end && s.address < initrd_end)
+                })
+            {
+                return Err(Error::InitramfsLoad);
+            }
+            initramfs.rewind().map_err(|_| Error::InitramfsLoad)?;
+            mem.read_volatile_from(address, initramfs, size)
+                .map_err(|_| Error::InitramfsLoad)?;
+            info!(
+                "TDX Initramfs loaded: address = 0x{:x}, size = 0x{:x}",
+                address.0, size
+            );
+            Some(arch::InitramfsConfig { address, size })
+        } else {
+            None
+        };
         let mut payload_info = None;
         let mut hob_offset = None;
         for section in sections {
@@ -2013,6 +2072,13 @@ impl Vm {
                         )
                         .unwrap();
 
+                        if let Some(ref initrd) = initramfs_config {
+                            payload_header.ramdisk_image = initrd.address.raw_value() as u32;
+                            payload_header.ramdisk_size = initrd.size as u32;
+                            mem.write_obj(payload_header, GuestAddress(section.address + 0x1f1))
+                                .map_err(|_| Error::InitramfsLoad)?;
+                        }
+
                         // Create the payload info that will be inserted into
                         // the HOB.
                         payload_info = Some(PayloadInfo {
@@ -2036,46 +2102,45 @@ impl Vm {
             }
         }
 
-        // Generate HOB
-        let mut hob = TdHob::start(hob_offset.unwrap());
+        // Generate HOB. Keep this fallible even though the parser requires
+        // TD_HOB, so callers cannot panic on a malformed section list.
+        let hob_address = hob_offset.ok_or(Error::ParseTdvf(TdvfError::MissingTdvfHob))?;
+        let mut hob = TdHob::start(hob_address);
 
         let mut sorted_sections = sections.to_vec();
-        sorted_sections.retain(|section| matches!(section.r#type, TdvfSectionType::TempMem));
+        sorted_sections.retain(|section| {
+            matches!(
+                section.r#type,
+                TdvfSectionType::TempMem
+                    | TdvfSectionType::TdHob
+                    | TdvfSectionType::Payload
+                    | TdvfSectionType::PayloadParam
+            )
+        });
+        if let Some(ref initrd) = initramfs_config {
+            let aligned_size = ((initrd.size + 4095) & !4095) as u64;
+            sorted_sections.push(TdvfSection {
+                data_offset: 0,
+                data_size: 0,
+                address: initrd.address.raw_value(),
+                size: aligned_size,
+                r#type: TdvfSectionType::TempMem,
+                attributes: 0,
+            });
+        }
 
         sorted_sections.sort_by_key(|section| section.address);
         sorted_sections.reverse();
 
-        for (start, size, ram) in Vm::hob_memory_resources(sorted_sections, &boot_guest_memory) {
-            hob.add_memory_resource(&mem, start, size, ram)
+        for (start, size, unaccepted) in
+            Vm::hob_memory_resources(sorted_sections, &boot_guest_memory)
+        {
+            hob.add_memory_resource(&mem, start, size, unaccepted)
                 .map_err(Error::PopulateHob)?;
         }
 
-        // MMIO regions
-        hob.add_mmio_resource(
-            &mem,
-            arch::layout::MEM_32BIT_DEVICES_START.raw_value(),
-            arch::layout::APIC_START.raw_value()
-                - arch::layout::MEM_32BIT_DEVICES_START.raw_value(),
-        )
-        .map_err(Error::PopulateHob)?;
-        let start_of_device_area = self
-            .memory_manager
-            .lock()
-            .unwrap()
-            .start_of_device_area()
-            .raw_value();
-        let end_of_device_area = self
-            .memory_manager
-            .lock()
-            .unwrap()
-            .end_of_device_area()
-            .raw_value();
-        hob.add_mmio_resource(
-            &mem,
-            start_of_device_area,
-            end_of_device_area - start_of_device_area,
-        )
-        .map_err(Error::PopulateHob)?;
+        // TDVF's HOB lists accepted and unaccepted RAM only. MMIO is
+        // described separately by ACPI and must not be advertised as RAM.
 
         // Loop over the ACPI tables and copy them to the HOB.
 
@@ -2097,11 +2162,15 @@ impl Vm {
 
         hob.finish(&mem).map_err(Error::PopulateHob)?;
 
-        Ok(hob_offset)
+        Ok((Some(hob_address), initramfs_config))
     }
 
     #[cfg(feature = "tdx")]
-    fn init_tdx_memory(&mut self, sections: &[TdvfSection]) -> Result<()> {
+    fn init_tdx_memory(
+        &mut self,
+        sections: &[TdvfSection],
+        initramfs_config: Option<arch::InitramfsConfig>,
+    ) -> Result<()> {
         let guest_memory = self.memory_manager.lock().as_ref().unwrap().guest_memory();
         let mem = guest_memory.memory();
 
@@ -2113,6 +2182,23 @@ impl Vm {
                     section.size,
                     /* TDVF_SECTION_ATTRIBUTES_EXTENDMR */
                     section.attributes == 1,
+                )
+                .map_err(Error::InitializeTdxMemoryRegion)?;
+        }
+
+        if let Some(initrd) = initramfs_config {
+            let aligned_size = (initrd.size as u64 + 4095) & !4095;
+            let host_addr = mem.get_host_address(initrd.address).map_err(|e| {
+                Error::InitializeTdxMemoryRegion(hypervisor::HypervisorVmError::InitMemRegionTdx(
+                    io::Error::other(format!("Failed to resolve TDX initramfs host address: {e}")),
+                ))
+            })?;
+            self.vm
+                .tdx_init_memory_region(
+                    host_addr as u64,
+                    initrd.address.raw_value(),
+                    aligned_size,
+                    true,
                 )
                 .map_err(Error::InitializeTdxMemoryRegion)?;
         }
@@ -2265,11 +2351,11 @@ impl Vm {
 
         // Configuring the TDX regions requires that the vCPUs are created.
         #[cfg(feature = "tdx")]
-        let hob_address = if tdx_enabled {
+        let (hob_address, initramfs_config) = if tdx_enabled {
             // TDX sections are written to memory.
             self.populate_tdx_sections(&sections)?
         } else {
-            None
+            (None, None)
         };
 
         // On aarch64 the ACPI tables depend on the vCPU mpidr which is only
@@ -2298,7 +2384,7 @@ impl Vm {
             // Let the hypervisor know which memory ranges are shared with the
             // guest. This prevents the guest from ignoring/discarding memory
             // regions provided by the host.
-            self.init_tdx_memory(&sections)?;
+            self.init_tdx_memory(&sections, initramfs_config)?;
             // With TDX memory and CPU state configured TDX setup is complete
             self.vm.tdx_finalize().map_err(Error::FinalizeTdx)?;
         }
