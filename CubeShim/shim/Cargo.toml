@@ -11,6 +11,7 @@ path = "src/main.rs"
 [features]
 default = ["async"]
 async =["async-trait","containerd-shim-protos/async", "containerd-shim/async", "futures"]
+tdx = ["cube-hypervisor/tdx"]
 
 
 [dependencies]
