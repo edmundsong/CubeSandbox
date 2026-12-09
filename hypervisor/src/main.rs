@@ -144,7 +144,7 @@ fn create_app(default_vcpus: String, default_memory: String, default_rng: String
                 .long("platform")
                 .help(
                     if cfg!(feature = "tdx") {
-                        "num_pci_segments=<num_pci_segments>,iommu_segments=<list_of_segments>,serial_number=<dmi_device_serial_number>,uuid=<dmi_device_uuid>,oem_strings=<list_of_strings>,tdx=on|off,prefault_memory=on|off"
+                        "num_pci_segments=<num_pci_segments>,iommu_segments=<list_of_segments>,serial_number=<dmi_device_serial_number>,uuid=<dmi_device_uuid>,oem_strings=<list_of_strings>,tdx=on|off,prefault_memory=on|off,prefault_memory_size=<size>"
                     } else {
                         "num_pci_segments=<num_pci_segments>,iommu_segments=<list_of_segments>,serial_number=<dmi_device_serial_number>,uuid=<dmi_device_uuid>,oem_strings=<list_of_strings>"
                     },

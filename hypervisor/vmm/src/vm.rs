@@ -1924,7 +1924,11 @@ impl Vm {
     fn populate_tdx_sections(
         &mut self,
         sections: &[TdvfSection],
-    ) -> Result<(Option<u64>, Option<arch::InitramfsConfig>)> {
+    ) -> Result<(
+        Option<u64>,
+        Option<arch::InitramfsConfig>,
+        Option<(u64, u64)>,
+    )> {
         use arch::x86_64::tdx::*;
         // Get the memory end *before* we start adding TDVF ram regions
         let boot_guest_memory = self
@@ -2017,7 +2021,17 @@ impl Vm {
             None
         };
         let mut payload_info = None;
+        let mut extra_payload_range: Option<(u64, u64)> = None;
         let mut hob_offset = None;
+        let is_elf_kernel = if let Some(payload_file) = self.kernel.as_mut() {
+            payload_file.rewind().map_err(Error::LoadPayload)?;
+            let mut magic = [0u8; 4];
+            let read_ok = std::io::Read::read_exact(payload_file, &mut magic).is_ok();
+            payload_file.rewind().map_err(Error::LoadPayload)?;
+            read_ok && magic == [0x7f, b'E', b'L', b'F']
+        } else {
+            false
+        };
         for section in sections {
             info!("Populating TDVF Section: {:x?}", section);
             match section.r#type {
@@ -2039,59 +2053,103 @@ impl Vm {
                 TdvfSectionType::Payload => {
                     info!("Copying payload to guest memory");
                     if let Some(payload_file) = self.kernel.as_mut() {
-                        let payload_size = payload_file
-                            .seek(SeekFrom::End(0))
-                            .map_err(Error::LoadPayload)?;
+                        if is_elf_kernel {
+                            let loader_result = linux_loader::loader::elf::Elf::load(
+                                mem.deref(),
+                                None,
+                                payload_file,
+                                Some(GuestAddress(section.address)),
+                            )
+                            .map_err(Error::KernelLoad)?;
+                            let entry_point = loader_result.kernel_load.raw_value();
+                            let kernel_end = loader_result.kernel_end;
+                            if entry_point < section.address
+                                || entry_point >= section.address + section.size
+                                || kernel_end > u64::from(u32::MAX)
+                                || !boot_guest_memory.address_in_range(GuestAddress(kernel_end - 1))
+                            {
+                                return Err(Error::InvalidPayloadType);
+                            }
+                            let payload_end = section.address + section.size;
+                            if kernel_end > payload_end {
+                                let aligned_end = (kernel_end + 4095) & !4095;
+                                extra_payload_range =
+                                    Some((payload_end, aligned_end - payload_end));
+                            }
+                            payload_info = Some(PayloadInfo {
+                                image_type: PayloadImageType::RawVmLinux,
+                                entry_point,
+                            });
+                        } else {
+                            let payload_size = payload_file
+                                .seek(SeekFrom::End(0))
+                                .map_err(Error::LoadPayload)?;
 
-                        payload_file
-                            .seek(SeekFrom::Start(0x1f1))
-                            .map_err(Error::LoadPayload)?;
+                            payload_file
+                                .seek(SeekFrom::Start(0x1f1))
+                                .map_err(Error::LoadPayload)?;
 
-                        let mut payload_header = linux_loader::bootparam::setup_header::default();
-                        payload_file
-                            .read_volatile(&mut payload_header.as_bytes())
+                            let mut payload_header =
+                                linux_loader::bootparam::setup_header::default();
+                            payload_file
+                                .read_volatile(&mut payload_header.as_bytes())
+                                .unwrap();
+
+                            if payload_header.header != 0x5372_6448 {
+                                return Err(Error::InvalidPayloadType);
+                            }
+
+                            if (payload_header.version < 0x0200)
+                                || ((payload_header.loadflags & 0x1) == 0x0)
+                            {
+                                return Err(Error::InvalidPayloadType);
+                            }
+
+                            payload_file
+                                .seek(SeekFrom::Start(0))
+                                .map_err(Error::LoadPayload)?;
+                            mem.read_volatile_from(
+                                GuestAddress(section.address),
+                                payload_file,
+                                payload_size as usize,
+                            )
                             .unwrap();
 
-                        if payload_header.header != 0x5372_6448 {
-                            return Err(Error::InvalidPayloadType);
-                        }
-
-                        if (payload_header.version < 0x0200)
-                            || ((payload_header.loadflags & 0x1) == 0x0)
-                        {
-                            return Err(Error::InvalidPayloadType);
-                        }
-
-                        payload_file
-                            .seek(SeekFrom::Start(0))
-                            .map_err(Error::LoadPayload)?;
-                        mem.read_volatile_from(
-                            GuestAddress(section.address),
-                            payload_file,
-                            payload_size as usize,
-                        )
-                        .unwrap();
-
-                        if let Some(ref initrd) = initramfs_config {
-                            payload_header.ramdisk_image = initrd.address.raw_value() as u32;
-                            payload_header.ramdisk_size = initrd.size as u32;
-                            mem.write_obj(payload_header, GuestAddress(section.address + 0x1f1))
+                            if let Some(ref initrd) = initramfs_config {
+                                payload_header.ramdisk_image = initrd.address.raw_value() as u32;
+                                payload_header.ramdisk_size = initrd.size as u32;
+                                mem.write_obj(
+                                    payload_header,
+                                    GuestAddress(section.address + 0x1f1),
+                                )
                                 .map_err(|_| Error::InitramfsLoad)?;
-                        }
+                            }
 
-                        // Create the payload info that will be inserted into
-                        // the HOB.
-                        payload_info = Some(PayloadInfo {
-                            image_type: PayloadImageType::BzImage,
-                            entry_point: section.address,
-                        });
+                            // Create the payload info that will be inserted into
+                            // the HOB.
+                            payload_info = Some(PayloadInfo {
+                                image_type: PayloadImageType::BzImage,
+                                entry_point: section.address,
+                            });
+                        }
                     }
                 }
                 TdvfSectionType::PayloadParam => {
                     info!("Copying payload parameters to guest memory");
-                    let cmdline = Self::generate_cmdline(
+                    let mut cmdline = Self::generate_cmdline(
                         self.config.lock().unwrap().payload.as_ref().unwrap(),
                     )?;
+                    if is_elf_kernel {
+                        if let Some(ref initrd) = initramfs_config {
+                            cmdline
+                                .insert_str(&format!(
+                                    "tdshim_initrd_addr=0x{:x} tdshim_initrd_size=0x{:x}",
+                                    initrd.address.raw_value(),
+                                    initrd.size
+                                ))
+                                .map_err(Error::CmdLineInsertStr)?;
+                        }
+                    }
                     mem.write_slice(
                         cmdline.as_cstring().unwrap().as_bytes_with_nul(),
                         GuestAddress(section.address),
@@ -2117,6 +2175,16 @@ impl Vm {
                     | TdvfSectionType::PayloadParam
             )
         });
+        if let Some((addr, size)) = extra_payload_range {
+            sorted_sections.push(TdvfSection {
+                data_offset: 0,
+                data_size: 0,
+                address: addr,
+                size,
+                r#type: TdvfSectionType::TempMem,
+                attributes: 0,
+            });
+        }
         if let Some(ref initrd) = initramfs_config {
             let aligned_size = ((initrd.size + 4095) & !4095) as u64;
             sorted_sections.push(TdvfSection {
@@ -2162,7 +2230,7 @@ impl Vm {
 
         hob.finish(&mem).map_err(Error::PopulateHob)?;
 
-        Ok((Some(hob_address), initramfs_config))
+        Ok((Some(hob_address), initramfs_config, extra_payload_range))
     }
 
     #[cfg(feature = "tdx")]
@@ -2170,6 +2238,7 @@ impl Vm {
         &mut self,
         sections: &[TdvfSection],
         initramfs_config: Option<&arch::InitramfsConfig>,
+        extra_payload_range: Option<(u64, u64)>,
     ) -> Result<()> {
         let guest_memory = self.memory_manager.lock().as_ref().unwrap().guest_memory();
         let mem = guest_memory.memory();
@@ -2183,6 +2252,19 @@ impl Vm {
                     /* TDVF_SECTION_ATTRIBUTES_EXTENDMR */
                     section.attributes == 1,
                 )
+                .map_err(Error::InitializeTdxMemoryRegion)?;
+        }
+
+        if let Some((addr, size)) = extra_payload_range {
+            let host_addr = mem.get_host_address(GuestAddress(addr)).map_err(|e| {
+                Error::InitializeTdxMemoryRegion(hypervisor::HypervisorVmError::InitMemRegionTdx(
+                    io::Error::other(format!(
+                        "Failed to resolve TDX extra payload host address: {e}"
+                    )),
+                ))
+            })?;
+            self.vm
+                .tdx_init_memory_region(host_addr as u64, addr, size, false)
                 .map_err(Error::InitializeTdxMemoryRegion)?;
         }
 
@@ -2206,14 +2288,37 @@ impl Vm {
         Ok(())
     }
 
+    /// Cap prefault ranges to at most `limit` bytes in ascending GPA order.
+    #[cfg(feature = "tdx")]
+    fn cap_prefault_ranges(ranges: &[(u64, u64)], limit: u64) -> Vec<(u64, u64)> {
+        let mut remaining = limit;
+        let mut capped = Vec::new();
+        for &(start, size) in ranges {
+            if remaining == 0 {
+                break;
+            }
+            let take = size.min(remaining);
+            if take > 0 {
+                capped.push((start, take));
+                remaining -= take;
+            }
+        }
+        capped
+    }
+
     /// Prefault the RAM left for the guest to accept, i.e. the boot RAM that
-    /// is not part of the initial TD image.
+    /// is not part of the initial TD image. Defaults to partial prefault
+    /// (512 MiB) unless `prefault_memory_size` specifies another cap (0 = all).
     #[cfg(feature = "tdx")]
     fn prefault_tdx_memory(
         &self,
         sections: &[arch::x86_64::tdx::TdvfSection],
         initramfs_config: Option<&arch::InitramfsConfig>,
+        extra_payload_range: Option<(u64, u64)>,
+        prefault_size: Option<u64>,
     ) {
+        const DEFAULT_TDX_PARTIAL_PREFAULT_SIZE: u64 = 512 << 20;
+
         if !self.vm.tdx_prefault_memory_supported() {
             warn!("TDX: KVM_PRE_FAULT_MEMORY is not supported, ignoring prefault_memory=on");
             return;
@@ -2221,6 +2326,16 @@ impl Vm {
 
         let boot_guest_memory = self.memory_manager.lock().unwrap().boot_guest_memory();
         let mut sorted_sections = sections.to_vec();
+        if let Some((addr, size)) = extra_payload_range {
+            sorted_sections.push(arch::x86_64::tdx::TdvfSection {
+                data_offset: 0,
+                data_size: 0,
+                address: addr,
+                size,
+                r#type: arch::x86_64::tdx::TdvfSectionType::TempMem,
+                attributes: 0,
+            });
+        }
         if let Some(ref initrd) = initramfs_config {
             let aligned_size = ((initrd.size + 4095) & !4095) as u64;
             sorted_sections.push(arch::x86_64::tdx::TdvfSection {
@@ -2239,6 +2354,12 @@ impl Vm {
             .into_iter()
             .filter_map(|(start, size, ram)| ram.then_some((start, size)))
             .collect();
+
+        let ranges = match prefault_size {
+            Some(0) => ranges,
+            Some(limit) => Self::cap_prefault_ranges(&ranges, limit),
+            None => Self::cap_prefault_ranges(&ranges, DEFAULT_TDX_PARTIAL_PREFAULT_SIZE),
+        };
 
         self.cpu_manager
             .lock()
@@ -2391,11 +2512,11 @@ impl Vm {
 
         // Configuring the TDX regions requires that the vCPUs are created.
         #[cfg(feature = "tdx")]
-        let (hob_address, initramfs_config) = if tdx_enabled {
+        let (hob_address, initramfs_config, extra_payload_range) = if tdx_enabled {
             // TDX sections are written to memory.
             self.populate_tdx_sections(&sections)?
         } else {
-            (None, None)
+            (None, None, None)
         };
 
         // On aarch64 the ACPI tables depend on the vCPU mpidr which is only
@@ -2424,19 +2545,24 @@ impl Vm {
             // Let the hypervisor know which memory ranges are shared with the
             // guest. This prevents the guest from ignoring/discarding memory
             // regions provided by the host.
-            self.init_tdx_memory(&sections, initramfs_config.as_ref())?;
+            self.init_tdx_memory(&sections, initramfs_config.as_ref(), extra_payload_range)?;
             // With TDX memory and CPU state configured TDX setup is complete
             self.vm.tdx_finalize().map_err(Error::FinalizeTdx)?;
 
-            if self
+            let prefault_cfg = self
                 .config
                 .lock()
                 .unwrap()
                 .platform
                 .as_ref()
-                .is_some_and(|p| p.tdx_prefault_memory)
-            {
-                self.prefault_tdx_memory(&sections, initramfs_config.as_ref());
+                .and_then(|p| p.tdx_prefault_memory.then_some(p.tdx_prefault_memory_size));
+            if let Some(prefault_size) = prefault_cfg {
+                self.prefault_tdx_memory(
+                    &sections,
+                    initramfs_config.as_ref(),
+                    extra_payload_range,
+                    prefault_size,
+                );
             }
         }
 

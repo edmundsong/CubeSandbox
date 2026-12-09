@@ -102,12 +102,16 @@ pub struct PlatformConfig {
     #[cfg(feature = "tdx")]
     #[serde(default)]
     pub tdx: bool,
-    // Map all guest RAM with `KVM_PRE_FAULT_MEMORY` before the guest starts,
+    // Map guest RAM with `KVM_PRE_FAULT_MEMORY` before the guest starts,
     // so that the guest accepting memory doesn't exit to the host for every
-    // page. This allocates all guest memory up front.
+    // page. Defaults to a partial prefault (512 MiB) unless
+    // `tdx_prefault_memory_size` specifies another cap (0 = all guest RAM).
     #[cfg(feature = "tdx")]
     #[serde(default)]
     pub tdx_prefault_memory: bool,
+    #[cfg(feature = "tdx")]
+    #[serde(default)]
+    pub tdx_prefault_memory_size: Option<u64>,
 }
 
 impl Default for PlatformConfig {
@@ -122,6 +126,8 @@ impl Default for PlatformConfig {
             tdx: false,
             #[cfg(feature = "tdx")]
             tdx_prefault_memory: false,
+            #[cfg(feature = "tdx")]
+            tdx_prefault_memory_size: None,
         }
     }
 }
