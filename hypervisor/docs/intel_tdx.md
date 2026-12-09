@@ -171,3 +171,27 @@ devices responsible for handling PCI hotplug (PCI hotplug controller, PCI
 Express Bus and Generic Event Device) will not be allowed, therefore the
 corresponding drivers will not be loaded and the PCI hotplug feature will not
 be supported.
+
+### Prefaulting guest memory
+
+A TD guest has to accept its RAM before using it, and every page it accepts
+normally exits to the host so that the page can be mapped into the TD. With
+the `prefault_memory` platform option (off by default), `cube-hypervisor` maps
+all the RAM left for the guest to accept with `KVM_PRE_FAULT_MEMORY` right
+after the TD is finalized, using one thread per vCPU, so that accepting memory
+no longer exits to the host for every page:
+
+```bash
+./target/release/cube-hypervisor \
+    --platform tdx=on,prefault_memory=on \
+    --firmware td-shim/target/release/final.bin \
+    --kernel bzImage \
+    --cmdline "root=/dev/vda3 console=hvc0 rw" \
+    --cpus boot=1 \
+    --memory size=1G \
+    --disk path=tdx_guest_img
+```
+
+This allocates all guest memory up front. It is best effort: if the host
+kernel does not support `KVM_PRE_FAULT_MEMORY`, or a range cannot be mapped,
+a warning is logged and the memory is faulted in on demand as usual.

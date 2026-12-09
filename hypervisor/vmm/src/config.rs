@@ -686,6 +686,8 @@ impl PlatformConfig {
             .add("oem_strings");
         #[cfg(feature = "tdx")]
         parser.add("tdx");
+        #[cfg(feature = "tdx")]
+        parser.add("prefault_memory");
         parser.parse(platform).map_err(Error::ParsePlatform)?;
 
         let num_pci_segments: u16 = parser
@@ -710,6 +712,12 @@ impl PlatformConfig {
             .map_err(Error::ParsePlatform)?
             .unwrap_or(Toggle(false))
             .0;
+        #[cfg(feature = "tdx")]
+        let tdx_prefault_memory = parser
+            .convert::<Toggle>("prefault_memory")
+            .map_err(Error::ParsePlatform)?
+            .unwrap_or(Toggle(false))
+            .0;
         Ok(PlatformConfig {
             num_pci_segments,
             iommu_segments,
@@ -718,6 +726,8 @@ impl PlatformConfig {
             oem_strings,
             #[cfg(feature = "tdx")]
             tdx,
+            #[cfg(feature = "tdx")]
+            tdx_prefault_memory,
         })
     }
 
@@ -3753,6 +3763,21 @@ mod tests {
             invalid_config.validate(),
             Err(ValidationError::InvalidPciSegment(17))
         );
+
+        #[cfg(feature = "tdx")]
+        {
+            assert!(!PlatformConfig::parse("tdx=on").unwrap().tdx_prefault_memory);
+            assert!(
+                PlatformConfig::parse("tdx=on,prefault_memory=on")
+                    .unwrap()
+                    .tdx_prefault_memory
+            );
+            assert!(
+                !PlatformConfig::parse("tdx=on,prefault_memory=off")
+                    .unwrap()
+                    .tdx_prefault_memory
+            );
+        }
 
         let mut still_valid_config = valid_config.clone();
         still_valid_config.platform = Some(PlatformConfig {

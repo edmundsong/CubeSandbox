@@ -2169,7 +2169,7 @@ impl Vm {
     fn init_tdx_memory(
         &mut self,
         sections: &[TdvfSection],
-        initramfs_config: Option<arch::InitramfsConfig>,
+        initramfs_config: Option<&arch::InitramfsConfig>,
     ) -> Result<()> {
         let guest_memory = self.memory_manager.lock().as_ref().unwrap().guest_memory();
         let mem = guest_memory.memory();
@@ -2204,6 +2204,46 @@ impl Vm {
         }
 
         Ok(())
+    }
+
+    /// Prefault the RAM left for the guest to accept, i.e. the boot RAM that
+    /// is not part of the initial TD image.
+    #[cfg(feature = "tdx")]
+    fn prefault_tdx_memory(
+        &self,
+        sections: &[arch::x86_64::tdx::TdvfSection],
+        initramfs_config: Option<&arch::InitramfsConfig>,
+    ) {
+        if !self.vm.tdx_prefault_memory_supported() {
+            warn!("TDX: KVM_PRE_FAULT_MEMORY is not supported, ignoring prefault_memory=on");
+            return;
+        }
+
+        let boot_guest_memory = self.memory_manager.lock().unwrap().boot_guest_memory();
+        let mut sorted_sections = sections.to_vec();
+        if let Some(ref initrd) = initramfs_config {
+            let aligned_size = ((initrd.size + 4095) & !4095) as u64;
+            sorted_sections.push(arch::x86_64::tdx::TdvfSection {
+                data_offset: 0,
+                data_size: 0,
+                address: initrd.address.raw_value(),
+                size: aligned_size,
+                r#type: arch::x86_64::tdx::TdvfSectionType::TempMem,
+                attributes: 0,
+            });
+        }
+        sorted_sections.sort_by_key(|section| section.address);
+        sorted_sections.reverse();
+
+        let ranges: Vec<(u64, u64)> = Vm::hob_memory_resources(sorted_sections, &boot_guest_memory)
+            .into_iter()
+            .filter_map(|(start, size, ram)| ram.then_some((start, size)))
+            .collect();
+
+        self.cpu_manager
+            .lock()
+            .unwrap()
+            .prefault_tdx_memory(&ranges);
     }
 
     fn setup_signal_handler(&mut self) -> Result<()> {
@@ -2384,9 +2424,20 @@ impl Vm {
             // Let the hypervisor know which memory ranges are shared with the
             // guest. This prevents the guest from ignoring/discarding memory
             // regions provided by the host.
-            self.init_tdx_memory(&sections, initramfs_config)?;
+            self.init_tdx_memory(&sections, initramfs_config.as_ref())?;
             // With TDX memory and CPU state configured TDX setup is complete
             self.vm.tdx_finalize().map_err(Error::FinalizeTdx)?;
+
+            if self
+                .config
+                .lock()
+                .unwrap()
+                .platform
+                .as_ref()
+                .is_some_and(|p| p.tdx_prefault_memory)
+            {
+                self.prefault_tdx_memory(&sections, initramfs_config.as_ref());
+            }
         }
 
         self.cpu_manager

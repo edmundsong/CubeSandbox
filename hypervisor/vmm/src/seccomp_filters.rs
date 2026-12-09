@@ -141,6 +141,8 @@ mod kvm {
     pub const KVM_SET_MEMORY_ATTRIBUTES: u64 = 0x4020_aed2;
     #[cfg(feature = "tdx")]
     pub const KVM_CREATE_GUEST_MEMFD: u64 = 0xc040_aed4;
+    #[cfg(feature = "tdx")]
+    pub const KVM_PRE_FAULT_MEMORY: u64 = 0xc040_aed5;
     pub const KVM_IRQFD: u64 = 0x4020_ae76;
     pub const KVM_IOEVENTFD: u64 = 0x4040_ae79;
     pub const KVM_SET_VCPU_EVENTS: u64 = 0x4040_aea0;
@@ -238,6 +240,8 @@ fn create_vmm_ioctl_seccomp_rule_common_kvm() -> Result<Vec<SeccompRule>, Backen
         and![Cond::new(1, ArgLen::Dword, Eq, KVM_IRQFD)?],
         and![Cond::new(1, ArgLen::Dword, Eq, KVM_RUN)?],
         and![Cond::new(1, ArgLen::Dword, Eq, KVM_MEMORY_ENCRYPT_OP)?],
+        #[cfg(feature = "tdx")]
+        and![Cond::new(1, ArgLen::Dword, Eq, KVM_PRE_FAULT_MEMORY)?],
         and![Cond::new(1, ArgLen::Dword, Eq, KVM_SET_DEVICE_ATTR,)?],
         and![Cond::new(1, ArgLen::Dword, Eq, KVM_HAS_DEVICE_ATTR,)?],
         and![Cond::new(1, ArgLen::Dword, Eq, KVM_SET_GSI_ROUTING)?],
@@ -989,7 +993,10 @@ pub fn get_seccomp_filter(
 mod tests {
     use super::{get_seccomp_filter, Thread};
     #[cfg(feature = "tdx")]
-    use super::{KVM_CREATE_GUEST_MEMFD, KVM_SET_MEMORY_ATTRIBUTES, KVM_SET_USER_MEMORY_REGION2};
+    use super::{
+        KVM_CREATE_GUEST_MEMFD, KVM_PRE_FAULT_MEMORY, KVM_SET_MEMORY_ATTRIBUTES,
+        KVM_SET_USER_MEMORY_REGION2,
+    };
     use hypervisor::HypervisorType;
     use seccompiler::{apply_filter, SeccompAction};
     use std::os::unix::io::AsRawFd;
@@ -1054,6 +1061,7 @@ mod tests {
                 KVM_CREATE_GUEST_MEMFD,
                 KVM_SET_USER_MEMORY_REGION2,
                 KVM_SET_MEMORY_ATTRIBUTES,
+                KVM_PRE_FAULT_MEMORY,
             ],
             false,
         );

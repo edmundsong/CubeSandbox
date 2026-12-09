@@ -102,6 +102,12 @@ pub struct PlatformConfig {
     #[cfg(feature = "tdx")]
     #[serde(default)]
     pub tdx: bool,
+    // Map all guest RAM with `KVM_PRE_FAULT_MEMORY` before the guest starts,
+    // so that the guest accepting memory doesn't exit to the host for every
+    // page. This allocates all guest memory up front.
+    #[cfg(feature = "tdx")]
+    #[serde(default)]
+    pub tdx_prefault_memory: bool,
 }
 
 impl Default for PlatformConfig {
@@ -114,6 +120,8 @@ impl Default for PlatformConfig {
             oem_strings: None,
             #[cfg(feature = "tdx")]
             tdx: false,
+            #[cfg(feature = "tdx")]
+            tdx_prefault_memory: false,
         }
     }
 }
