@@ -81,9 +81,16 @@ fn virtio_balloon_thread_rules() -> Vec<(i64, Vec<SeccompRule>)> {
     vec![(libc::SYS_fallocate, vec![])]
 }
 
+fn create_virtio_block_fcntl_seccomp_rule() -> Vec<SeccompRule> {
+    or![and![
+        Cond::new(1, ArgLen::Dword, Eq, libc::F_GETFD as u64).unwrap()
+    ]]
+}
+
 fn virtio_block_thread_rules() -> Vec<(i64, Vec<SeccompRule>)> {
     vec![
         (libc::SYS_fallocate, vec![]),
+        (libc::SYS_fcntl, create_virtio_block_fcntl_seccomp_rule()),
         (libc::SYS_fdatasync, vec![]),
         (libc::SYS_fsync, vec![]),
         (libc::SYS_ftruncate, vec![]),
@@ -535,6 +542,32 @@ mod tests {
     fn strict_balloon_filter_compiles() {
         let filter = get_seccomp_filter(&SeccompAction::Trap, Thread::VirtioBalloon).unwrap();
         assert!(!filter.is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn strict_block_filter_allows_fcntl_getfd() {
+        let (socket, _peer) = UnixStream::pair().unwrap();
+        let filter = get_seccomp_filter(&SeccompAction::Trap, Thread::VirtioBlock).unwrap();
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed: {}", std::io::Error::last_os_error());
+
+        if pid == 0 {
+            if apply_filter(&filter).is_err() {
+                unsafe { libc::syscall(libc::SYS_exit, 3) };
+            }
+            let result =
+                unsafe { libc::syscall(libc::SYS_fcntl, socket.as_raw_fd(), libc::F_GETFD) };
+            unsafe { libc::syscall(libc::SYS_exit, if result >= 0 { 0 } else { 2 }) };
+            unreachable!();
+        }
+
+        let mut status = 0;
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+        assert!(
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+            "strict block filter rejected fcntl(F_GETFD): wait status {status:#x}"
+        );
     }
 
     #[cfg(target_os = "linux")]
