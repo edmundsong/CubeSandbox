@@ -151,6 +151,13 @@ ioctl_iowr_nr!(KVM_PRE_FAULT_MEMORY, KVMIO, 0xd5, KvmPreFaultMemory);
 #[cfg(feature = "tdx")]
 const KVM_CAP_PRE_FAULT_MEMORY: u32 = 236;
 #[cfg(feature = "tdx")]
+const KVM_CAP_X86_APIC_BUS_CYCLES_NS: u32 = 237;
+/// APIC bus cycle of a TD. The TDX module virtualizes CPUID.0x15 with a fixed
+/// 25 MHz core crystal clock, which the guest uses as the APIC timer
+/// frequency.
+#[cfg(feature = "tdx")]
+const TDX_APIC_BUS_CYCLES_NS: u64 = 40;
+#[cfg(feature = "tdx")]
 const KVM_MEM_GUEST_MEMFD: u32 = 1 << 2;
 #[cfg(feature = "tdx")]
 const KVM_MEMORY_ATTRIBUTE_PRIVATE: u64 = 1 << 3;
@@ -1001,6 +1008,19 @@ impl vm::Vm for KvmVm {
     ///
     #[cfg(feature = "tdx")]
     fn tdx_init(&self, cpuid: &[CpuIdEntry], _max_vcpus: u32) -> vm::Result<()> {
+        // Make KVM's APIC timer emulation match the APIC timer frequency the
+        // TDX module enumerates to the guest (KVM defaults to 1 ns per bus
+        // cycle). This requires the in-kernel local APIC and must be done
+        // before any vCPU is created.
+        let mut apic_cap = kvm_enable_cap {
+            cap: KVM_CAP_X86_APIC_BUS_CYCLES_NS,
+            ..Default::default()
+        };
+        apic_cap.args[0] = TDX_APIC_BUS_CYCLES_NS;
+        self.fd.enable_cap(&apic_cap).map_err(|e| {
+            vm::HypervisorVmError::SetTdxApicBusCycles(std::io::Error::from_raw_os_error(e.errno()))
+        })?;
+
         // Forward TDVMCALL<MapGPA> as KVM_HC_MAP_GPA_RANGE so userspace can
         // switch guest_memfd pages between private and shared mappings.
         let mut cap = kvm_enable_cap {
