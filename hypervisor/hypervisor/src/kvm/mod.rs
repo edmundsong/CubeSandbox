@@ -160,6 +160,10 @@ const TDX_APIC_BUS_CYCLES_NS: u64 = 40;
 #[cfg(feature = "tdx")]
 const KVM_MEM_GUEST_MEMFD: u32 = 1 << 2;
 #[cfg(feature = "tdx")]
+const KVM_GUEST_MEMFD_FLAG_MMAP: u64 = 1 << 0;
+#[cfg(feature = "tdx")]
+const TDX_HUGEPAGE_SIZE: u64 = 2 << 20;
+#[cfg(feature = "tdx")]
 const KVM_MEMORY_ATTRIBUTE_PRIVATE: u64 = 1 << 3;
 #[cfg(feature = "tdx")]
 const TDX_TD_ATTR_SEPT_VE_DISABLE: u64 = 1 << 28;
@@ -768,18 +772,40 @@ impl vm::Vm for KvmVm {
             // TDX private pages must have guest_memfd backing. Keep the
             // userspace mapping as the shared view and the source of the
             // initial firmware contents.
+            // Prefer GUEST_MEMFD_FLAG_MMAP on 2 MiB-aligned regions so we can
+            // hint MADV_HUGEPAGE for 2 MiB S-EPT folios, falling back to
+            // flags=0 on kernels without GUEST_MEMFD_FLAG_MMAP.
+            let try_hugepage = region.memory_size >= TDX_HUGEPAGE_SIZE
+                && region.guest_phys_addr % TDX_HUGEPAGE_SIZE == 0;
+            let mut used_mmap_flag = false;
             let mut create = KvmCreateGuestMemfd {
                 size: region.memory_size,
-                flags: 0,
+                flags: if try_hugepage {
+                    KVM_GUEST_MEMFD_FLAG_MMAP
+                } else {
+                    0
+                },
                 reserved: [0; 6],
             };
-            let fd = unsafe {
+            let mut fd = unsafe {
                 ioctl_with_val(
                     &self.fd.as_raw_fd(),
                     KVM_CREATE_GUEST_MEMFD(),
                     &mut create as *mut _ as std::os::raw::c_ulong,
                 )
             };
+            if fd >= 0 && try_hugepage {
+                used_mmap_flag = true;
+            } else if fd < 0 && try_hugepage {
+                create.flags = 0;
+                fd = unsafe {
+                    ioctl_with_val(
+                        &self.fd.as_raw_fd(),
+                        KVM_CREATE_GUEST_MEMFD(),
+                        &mut create as *mut _ as std::os::raw::c_ulong,
+                    )
+                };
+            }
             if fd < 0 {
                 return Err(vm::HypervisorVmError::CreateUserMemory(
                     std::io::Error::last_os_error().into(),
@@ -787,6 +813,25 @@ impl vm::Vm for KvmVm {
             }
             // SAFETY: KVM_CREATE_GUEST_MEMFD returned an owned file descriptor.
             let guest_memfd = unsafe { File::from_raw_fd(fd) };
+            if used_mmap_flag {
+                if let Ok(len) = usize::try_from(region.memory_size) {
+                    // Best-effort 2 MiB THP hint on the guest_memfd VMA.
+                    let mapped = unsafe {
+                        libc::mmap(
+                            std::ptr::null_mut(),
+                            len,
+                            libc::PROT_READ | libc::PROT_WRITE,
+                            libc::MAP_SHARED,
+                            guest_memfd.as_raw_fd(),
+                            0,
+                        )
+                    };
+                    if mapped != libc::MAP_FAILED {
+                        let _ = unsafe { libc::madvise(mapped, len, libc::MADV_HUGEPAGE) };
+                        let _ = unsafe { libc::munmap(mapped, len) };
+                    }
+                }
+            }
             let region2 = KvmUserspaceMemoryRegion2 {
                 slot: region.slot,
                 flags: region.flags | KVM_MEM_GUEST_MEMFD,
