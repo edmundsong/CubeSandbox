@@ -557,12 +557,14 @@ impl SandBox {
         }
 
         //disk
+        let disk_index_offset = if self.conf.tdx { 2 } else { 0 };
         for (i, d) in self.conf.disk.iter().enumerate() {
+            let disk_idx = i as u32 + disk_index_offset;
             let ds = agent::Storage {
                 driver: Disk::driver(),
-                source: Disk::guest_device_path(i as u32),
+                source: Disk::guest_device_path(disk_idx),
                 fstype: d.fs_type.clone(),
-                mount_point: Disk::guest_mount_point(i as u32),
+                mount_point: Disk::guest_mount_point(disk_idx),
                 options: d.opt().into(),
                 driver_options: d.driver_opt().into(),
                 ..Default::default()
@@ -927,7 +929,24 @@ impl SandBox {
     }
 
     pub async fn prepare_resource(&mut self) -> CResult<VmConfig> {
-        let mut vc = VmConfig::new(&self.conf.os_image_path, &self.conf.agent_path);
+        #[cfg(feature = "tdx")]
+        let mut vc = if self.conf.tdx {
+            let fw = self
+                .conf
+                .firmware_path
+                .as_deref()
+                .unwrap_or(crate::hypervisor::config::DEFAULT_TDX_FIRMWARE_PATH);
+            VmConfig::new_tdx(&self.conf.os_image_path, &self.conf.agent_path, fw)
+        } else {
+            VmConfig::new(&self.conf.os_image_path, &self.conf.agent_path)
+        };
+        #[cfg(not(feature = "tdx"))]
+        let mut vc = {
+            if self.conf.tdx {
+                return Err("TDX requested via cube.vm.tdx=true, but shim was built without the 'tdx' feature".to_string());
+            }
+            VmConfig::new(&self.conf.os_image_path, &self.conf.agent_path)
+        };
         vc.set_kernel(self.conf.kernel.clone())
             .set_vcpus(self.conf.vm_res.cpu)
             .set_memory(self.conf.vm_res.memory, false)

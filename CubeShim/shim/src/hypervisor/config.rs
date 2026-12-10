@@ -16,6 +16,8 @@ use crate::sandbox::net::Net;
 use crate::sandbox::pmem::{Pmem, HYP_AGENT_ID, HYP_OS_IMAGE_ID};
 
 use cube_hypervisor::config::{RateLimiterConfig, TokenBucketConfig};
+#[cfg(feature = "tdx")]
+use cube_hypervisor::vm_config::PlatformConfig;
 use cube_hypervisor::vm_config::{
     BalloonConfig, ConsoleConfig, ConsoleOutputMode, CpuTopology, DiskConfig, FsConfig,
     IvshmemConfig, MacAddr, NetConfig, PayloadConfig, PmemConfig, RngConfig, VmConfig as VC,
@@ -30,6 +32,13 @@ use serde::{Deserialize, Serialize};
 pub const IMAGE_PATH: &str = "/usr/local/services/cubetoolbox/cube-image/cube-guest-image-cpu.img";
 /// Independent cube-agent.ext4 (virtio-pmem1). Prefer this over baking agent into guest image.
 pub const DEFAULT_AGENT_PATH: &str = "/usr/local/services/cubetoolbox/cube-agent/cube-agent.ext4";
+#[cfg(feature = "tdx")]
+pub const DEFAULT_TDX_FIRMWARE_PATH: &str =
+    "/usr/local/services/cubetoolbox/cube-firmware/td-shim.bin";
+#[cfg(feature = "tdx")]
+pub const HYP_DISK_OS_IMAGE_ID: &str = "disk-cube-os-image";
+#[cfg(feature = "tdx")]
+pub const HYP_DISK_AGENT_ID: &str = "disk-cube-agent";
 
 pub const VIRTIO_FS_TAG: &str = "cubeShared";
 pub const VIRTIO_FS_ID: &str = "cube-fs";
@@ -72,6 +81,10 @@ pub struct VmConfig {
     pub vsock: Option<VsockConfig>,
     pub sys_ctrl: bool,
     pub rng: RngConfig,
+    #[cfg(feature = "tdx")]
+    pub tdx: bool,
+    #[cfg(feature = "tdx")]
+    pub firmware: Option<String>,
 }
 
 impl VmConfig {
@@ -94,13 +107,58 @@ impl VmConfig {
         ]
     }
 
+    /// Builtin disk0=OS image (/dev/vda), disk1=agent.ext4 (/dev/vdb) for TDX
+    /// guests where virtio-pmem DAX is not used for private memory.
+    #[cfg(feature = "tdx")]
+    pub fn builtin_disks(os_image_path: &str, agent_path: &str) -> Vec<DiskConfig> {
+        vec![
+            DiskConfig {
+                id: Some(HYP_DISK_OS_IMAGE_ID.to_string()),
+                path: Some(PathBuf::from(os_image_path)),
+                readonly: true,
+                iommu: true,
+                ..Default::default()
+            },
+            DiskConfig {
+                id: Some(HYP_DISK_AGENT_ID.to_string()),
+                path: Some(PathBuf::from(agent_path)),
+                readonly: true,
+                iommu: true,
+                ..Default::default()
+            },
+        ]
+    }
+
     pub fn new(os_image_path: &str, agent_path: &str) -> Self {
-        let mut params = vec![
-            "root=/dev/pmem0".to_string(),
-            "rootflags=dax,errors=remount-ro ro".to_string(),
-            "rootfstype=ext4".to_string(),
-            "panic=1".to_string(),
-        ];
+        Self::new_inner(os_image_path, agent_path, false, None)
+    }
+
+    #[cfg(feature = "tdx")]
+    pub fn new_tdx(os_image_path: &str, agent_path: &str, firmware_path: &str) -> Self {
+        Self::new_inner(os_image_path, agent_path, true, Some(firmware_path))
+    }
+
+    fn new_inner(
+        os_image_path: &str,
+        agent_path: &str,
+        tdx: bool,
+        firmware_path: Option<&str>,
+    ) -> Self {
+        let mut params = if tdx {
+            vec![
+                "root=/dev/vda".to_string(),
+                "rootflags=errors=remount-ro ro".to_string(),
+                "rootfstype=ext4".to_string(),
+                "panic=1".to_string(),
+            ]
+        } else {
+            vec![
+                "root=/dev/pmem0".to_string(),
+                "rootflags=dax,errors=remount-ro ro".to_string(),
+                "rootfstype=ext4".to_string(),
+                "panic=1".to_string(),
+            ]
+        };
         #[cfg(target_arch = "x86_64")]
         params.extend(["no_timer_check".to_string(), "noreplace-smp".to_string()]);
         params.extend(["printk.devkmsg=on".to_string()]);
@@ -114,13 +172,36 @@ impl VmConfig {
             "audit=0".to_string(),
             "LANG=C".to_string(),
             "raid=noautodetect".to_string(),
-            "earlyprintk=ttyS0".to_string(),
+        ]);
+        if !tdx {
+            params.push("earlyprintk=ttyS0".to_string());
+        }
+        params.extend([
             "agent.debug_console".to_string(),
             "agent.debug_console_vport=1026".to_string(),
             "mitigations=off".to_string(),
         ]);
 
-        let pmems = Self::builtin_pmems(os_image_path, agent_path);
+        #[cfg(feature = "tdx")]
+        let (disks, pmems) = if tdx {
+            (
+                Some(Self::builtin_disks(os_image_path, agent_path)),
+                Some(Vec::new()),
+            )
+        } else {
+            (
+                Some(Vec::new()),
+                Some(Self::builtin_pmems(os_image_path, agent_path)),
+            )
+        };
+        #[cfg(not(feature = "tdx"))]
+        let (disks, pmems) = {
+            let _ = (tdx, firmware_path);
+            (
+                Some(Vec::new()),
+                Some(Self::builtin_pmems(os_image_path, agent_path)),
+            )
+        };
 
         //console/serial
         let console = ConsoleConfig {
@@ -134,10 +215,10 @@ impl VmConfig {
             dirty_log: false,
             cmdlines: params,
             kernel: String::default(),
-            disks: Some(Vec::new()),
+            disks,
             nets: Some(Vec::new()),
             fss: Some(Vec::new()),
-            pmems: Some(pmems),
+            pmems,
             serial: console.clone(),
             console,
             vsock: None,
@@ -146,6 +227,10 @@ impl VmConfig {
                 src: PathBuf::from("/dev/urandom"),
                 iommu: false,
             },
+            #[cfg(feature = "tdx")]
+            tdx,
+            #[cfg(feature = "tdx")]
+            firmware: firmware_path.map(ToString::to_string),
         }
     }
 }
@@ -172,19 +257,35 @@ impl VmConfig {
 
         vc.memory.size = self.memory_size * MI_B;
         vc.memory.dirty_log = self.dirty_log;
-        vc.balloon = Some(BalloonConfig {
-            size: 0,
-            deflate_on_oom: false,
-            free_page_reporting: true,
-        });
+        #[cfg(feature = "tdx")]
+        let tdx_enabled = self.tdx;
+        #[cfg(not(feature = "tdx"))]
+        let tdx_enabled = false;
+        if !tdx_enabled {
+            vc.balloon = Some(BalloonConfig {
+                size: 0,
+                deflate_on_oom: false,
+                free_page_reporting: true,
+            });
+        }
 
         let cmds = self.cmdlines.join(" ").to_string();
         let payload = PayloadConfig {
+            #[cfg(feature = "tdx")]
+            firmware: self.firmware.as_ref().map(PathBuf::from),
             cmdline: Some(cmds),
             kernel: Some(self.kernel.clone().into()),
             ..Default::default()
         };
         vc.payload = Some(payload);
+
+        #[cfg(feature = "tdx")]
+        if self.tdx {
+            vc.platform = Some(PlatformConfig {
+                tdx: true,
+                ..Default::default()
+            });
+        }
 
         vc.disks = self.disks.clone();
         vc.net = self.nets.clone();
@@ -570,6 +671,37 @@ mod tests {
         assert_eq!(pmems[0].id.as_deref(), Some(HYP_OS_IMAGE_ID));
         assert_eq!(pmems[1].file, PathBuf::from("/agent.ext4"));
         assert_eq!(pmems[1].id.as_deref(), Some(HYP_AGENT_ID));
+    }
+
+    #[cfg(feature = "tdx")]
+    #[test]
+    fn tdx_config_uses_builtin_virtio_blk_instead_of_pmem() {
+        let mut config = VmConfig::new_tdx("/os.img", "/agent.ext4", "/fw/td-shim.bin");
+        config.set_kernel("/vmlinux".to_string());
+        config.set_vcpus(2);
+        config.set_memory(2048, false);
+        let hv_cfg = config.to_vm_config();
+
+        assert!(config.pmems.as_ref().unwrap().is_empty());
+        let disks = config.disks.as_ref().unwrap();
+        assert_eq!(disks.len(), 2);
+        assert_eq!(disks[0].path.as_ref().unwrap(), &PathBuf::from("/os.img"));
+        assert!(disks[0].readonly && disks[0].iommu);
+        assert_eq!(
+            disks[1].path.as_ref().unwrap(),
+            &PathBuf::from("/agent.ext4")
+        );
+        assert!(disks[1].readonly && disks[1].iommu);
+
+        assert!(config.cmdlines.contains(&"root=/dev/vda".to_string()));
+        assert!(!config.cmdlines.contains(&"root=/dev/pmem0".to_string()));
+        assert!(!config.cmdlines.contains(&"earlyprintk=ttyS0".to_string()));
+        assert!(hv_cfg.platform.as_ref().unwrap().tdx);
+        assert_eq!(
+            hv_cfg.payload.as_ref().unwrap().firmware.as_ref().unwrap(),
+            &PathBuf::from("/fw/td-shim.bin")
+        );
+        assert!(hv_cfg.balloon.is_none());
     }
 
     #[test]

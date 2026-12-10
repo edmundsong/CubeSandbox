@@ -28,6 +28,10 @@ pub const ANNO_VM_KERNEL_CMDLINE_APPEND: &str = "cube.vm.kernel.cmdline.append";
 pub const ANNO_VM_AGENT: &str = "cube.vm.agent.path";
 /// Override path to guest OS image (virtio-pmem0).
 pub const ANNO_VM_OS_IMAGE: &str = "cube.vm.os-image.path";
+/// Enable Intel TDX guest protection when built with the `tdx` feature.
+pub const ANNO_VM_TDX: &str = "cube.vm.tdx";
+/// Override path to TDX firmware (e.g., td-shim.bin).
+pub const ANNO_VM_FIRMWARE: &str = "cube.vm.firmware.path";
 pub const ANNO_SNAPSHOT_BASE: &str = "cube.vm.snapshot.base.path";
 pub const ANNO_SNAPSHOT_MEMORY_VOL_URL: &str = "cube.vm.snapshot.memory_vol_url";
 pub const ANNO_APP_SNAPSHOT_CREATE: &str = "cube.appsnapshot.create";
@@ -72,6 +76,8 @@ pub struct Config {
     pub app_snapshot_create: bool,
     pub app_snapshot_restore: bool,
     pub use_passfd_io: bool,
+    pub tdx: bool,
+    pub firmware_path: Option<String>,
     /// Extra kernel cmdline parameters injected through annotations.
     pub extra_kernel_params: Vec<String>,
 }
@@ -102,6 +108,8 @@ impl Default for Config {
             app_snapshot_create: false,
             app_snapshot_restore: false,
             use_passfd_io: false,
+            tdx: false,
+            firmware_path: None,
             extra_kernel_params: Vec::new(),
         }
     }
@@ -188,6 +196,14 @@ impl Config {
             .get("cube.use_passfd_io")
             .map(|v| v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
+        let tdx = anno
+            .get(ANNO_VM_TDX)
+            .map(|v| v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        let firmware_path = anno
+            .get(ANNO_VM_FIRMWARE)
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
 
         let mut cube_vips = String::new();
         if let Some(v) = anno.get(ANNO_CUBE_VIPS) {
@@ -266,6 +282,8 @@ impl Config {
             virtiofs,
             vips: cube_vips,
             product: prod,
+            tdx,
+            firmware_path,
             snapshot: false,
             vfio_nets,
             vfio_disks,
