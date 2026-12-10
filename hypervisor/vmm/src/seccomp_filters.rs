@@ -641,7 +641,11 @@ fn vmm_thread_rules(
         (libc::SYS_tkill, vec![]),
         (
             libc::SYS_umask,
-            or![and![Cond::new(0, ArgLen::Dword, Eq, 0o077)?]],
+            or![
+                and![Cond::new(0, ArgLen::Dword, Eq, 0o077)?],
+                // Native virtiofsd (PassthroughFs::new) clears umask to 0o000.
+                and![Cond::new(0, ArgLen::Dword, Eq, 0o000)?],
+            ],
         ),
         #[cfg(any(
             target_arch = "x86_64",
