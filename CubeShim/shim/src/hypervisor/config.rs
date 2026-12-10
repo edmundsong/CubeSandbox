@@ -16,6 +16,8 @@ use crate::sandbox::net::Net;
 use crate::sandbox::pmem::{Pmem, HYP_AGENT_ID, HYP_OS_IMAGE_ID};
 
 use cube_hypervisor::config::{RateLimiterConfig, TokenBucketConfig};
+#[cfg(feature = "tdx")]
+use cube_hypervisor::vm_config::PlatformConfig;
 use cube_hypervisor::vm_config::{
     BalloonConfig, ConsoleConfig, ConsoleOutputMode, CpuTopology, DiskConfig, FsConfig,
     IvshmemConfig, MacAddr, NetConfig, PayloadConfig, PmemConfig, RngConfig, VmConfig as VC,
@@ -30,6 +32,10 @@ use serde::{Deserialize, Serialize};
 pub const IMAGE_PATH: &str = "/usr/local/services/cubetoolbox/cube-image/cube-guest-image-cpu.img";
 /// Independent cube-agent.ext4 (virtio-pmem1). Prefer this over baking agent into guest image.
 pub const DEFAULT_AGENT_PATH: &str = "/usr/local/services/cubetoolbox/cube-agent/cube-agent.ext4";
+pub const DEFAULT_TDX_FIRMWARE_PATH: &str = "/usr/local/services/cubetoolbox/tdx/td-shim.bin";
+pub const HYP_DISK_OS_IMAGE_ID: &str = "disk-cube-os-image";
+pub const HYP_DISK_AGENT_ID: &str = "disk-cube-agent";
+const TDX_DISK_IDS: [&str; 2] = [HYP_DISK_OS_IMAGE_ID, HYP_DISK_AGENT_ID];
 
 pub const VIRTIO_FS_TAG: &str = "cubeShared";
 pub const VIRTIO_FS_ID: &str = "cube-fs";
@@ -72,6 +78,31 @@ pub struct VmConfig {
     pub vsock: Option<VsockConfig>,
     pub sys_ctrl: bool,
     pub rng: RngConfig,
+    pub tdx: bool,
+    pub firmware: Option<String>,
+}
+
+pub(crate) enum BlockDevice<'a> {
+    Data(usize, &'a Disk),
+    Image(usize, &'a Pmem),
+}
+
+pub(crate) fn block_layout<'a>(
+    tdx: bool,
+    disks: &'a [Disk],
+    images: &'a [Pmem],
+) -> impl Iterator<Item = (u32, BlockDevice<'a>)> {
+    let first = if tdx { TDX_DISK_IDS.len() as u32 } else { 0 };
+    let data = disks
+        .iter()
+        .enumerate()
+        .map(|(index, disk)| BlockDevice::Data(index, disk));
+    let apps = images
+        .iter()
+        .enumerate()
+        .filter(move |(_, image)| tdx && !image.placeholder)
+        .map(|(index, image)| BlockDevice::Image(index, image));
+    (first..).zip(data.chain(apps))
 }
 
 impl VmConfig {
@@ -94,13 +125,52 @@ impl VmConfig {
         ]
     }
 
+    /// Builtin disk0=OS image (/dev/vda), disk1=agent.ext4 (/dev/vdb) for TDX
+    /// guests where virtio-pmem DAX is not used for private memory.
+    pub fn builtin_disks(os_image_path: &str, agent_path: &str) -> Vec<DiskConfig> {
+        TDX_DISK_IDS
+            .into_iter()
+            .zip([os_image_path, agent_path])
+            .map(|(id, path)| DiskConfig {
+                id: Some(id.to_owned()),
+                path: Some(PathBuf::from(path)),
+                readonly: true,
+                iommu: true,
+                ..Default::default()
+            })
+            .collect()
+    }
+
     pub fn new(os_image_path: &str, agent_path: &str) -> Self {
-        let mut params = vec![
-            "root=/dev/pmem0".to_string(),
-            "rootflags=dax,errors=remount-ro ro".to_string(),
-            "rootfstype=ext4".to_string(),
-            "panic=1".to_string(),
-        ];
+        Self::new_inner(os_image_path, agent_path, false, None)
+    }
+
+    pub(crate) fn new_tdx(os_image_path: &str, agent_path: &str, firmware_path: &str) -> Self {
+        Self::new_inner(os_image_path, agent_path, true, Some(firmware_path))
+    }
+
+    fn new_inner(
+        os_image_path: &str,
+        agent_path: &str,
+        tdx: bool,
+        firmware_path: Option<&str>,
+    ) -> Self {
+        let mut params = if tdx {
+            vec![
+                "root=/dev/vda".to_string(),
+                "cube.agent_dev=/dev/vdb".to_string(),
+                "rootflags=errors=remount-ro ro".to_string(),
+                "rootfstype=ext4".to_string(),
+                "panic=1".to_string(),
+            ]
+        } else {
+            vec![
+                "root=/dev/pmem0".to_string(),
+                "rootflags=dax,errors=remount-ro ro".to_string(),
+                "rootfstype=ext4".to_string(),
+                "panic=1".to_string(),
+            ]
+        };
         #[cfg(target_arch = "x86_64")]
         params.extend(["no_timer_check".to_string(), "noreplace-smp".to_string()]);
         params.extend(["printk.devkmsg=on".to_string()]);
@@ -114,13 +184,27 @@ impl VmConfig {
             "audit=0".to_string(),
             "LANG=C".to_string(),
             "raid=noautodetect".to_string(),
-            "earlyprintk=ttyS0".to_string(),
+        ]);
+        if !tdx {
+            params.push("earlyprintk=ttyS0".to_string());
+        }
+        params.extend([
             "agent.debug_console".to_string(),
             "agent.debug_console_vport=1026".to_string(),
             "mitigations=off".to_string(),
         ]);
 
-        let pmems = Self::builtin_pmems(os_image_path, agent_path);
+        let (disks, pmems) = if tdx {
+            (
+                Some(Self::builtin_disks(os_image_path, agent_path)),
+                Some(Vec::new()),
+            )
+        } else {
+            (
+                Some(Vec::new()),
+                Some(Self::builtin_pmems(os_image_path, agent_path)),
+            )
+        };
 
         //console/serial
         let console = ConsoleConfig {
@@ -134,10 +218,10 @@ impl VmConfig {
             dirty_log: false,
             cmdlines: params,
             kernel: String::default(),
-            disks: Some(Vec::new()),
+            disks,
             nets: Some(Vec::new()),
             fss: Some(Vec::new()),
-            pmems: Some(pmems),
+            pmems,
             serial: console.clone(),
             console,
             vsock: None,
@@ -146,6 +230,8 @@ impl VmConfig {
                 src: PathBuf::from("/dev/urandom"),
                 iommu: false,
             },
+            tdx,
+            firmware: firmware_path.map(ToString::to_string),
         }
     }
 }
@@ -162,29 +248,40 @@ impl VmConfig {
 
         vc.cpus.max_vcpus = self.vcpus as u8;
         vc.cpus.boot_vcpus = self.vcpus as u8;
-        let topology = CpuTopology {
+        vc.cpus.topology = (!self.tdx).then_some(CpuTopology {
             threads_per_core: 1,
             cores_per_die: self.vcpus as u8,
             dies_per_package: 1,
             packages: 1,
-        };
-        vc.cpus.topology = Some(topology);
+        });
 
         vc.memory.size = self.memory_size * MI_B;
         vc.memory.dirty_log = self.dirty_log;
-        vc.balloon = Some(BalloonConfig {
-            size: 0,
-            deflate_on_oom: false,
-            free_page_reporting: true,
-        });
+        if !self.tdx {
+            vc.balloon = Some(BalloonConfig {
+                size: 0,
+                deflate_on_oom: false,
+                free_page_reporting: true,
+            });
+        }
 
         let cmds = self.cmdlines.join(" ").to_string();
         let payload = PayloadConfig {
+            #[cfg(feature = "tdx")]
+            firmware: self.firmware.as_ref().map(PathBuf::from),
             cmdline: Some(cmds),
             kernel: Some(self.kernel.clone().into()),
             ..Default::default()
         };
         vc.payload = Some(payload);
+
+        #[cfg(feature = "tdx")]
+        if self.tdx {
+            vc.platform = Some(PlatformConfig {
+                tdx: true,
+                ..Default::default()
+            });
+        }
 
         vc.disks = self.disks.clone();
         vc.net = self.nets.clone();
@@ -328,6 +425,29 @@ impl VmConfig {
         }
         self
     }
+    pub fn add_storage(&mut self, disks: &[Disk], images: &[Pmem]) -> &mut Self {
+        for (_, device) in block_layout(self.tdx, disks, images) {
+            match device {
+                BlockDevice::Data(_, disk) => {
+                    self.add_disks(std::slice::from_ref(disk));
+                }
+                BlockDevice::Image(_, image) => {
+                    self.disks.get_or_insert_with(Vec::new).push(DiskConfig {
+                        id: Some(image.id.clone()),
+                        path: Some(image.file.clone().into()),
+                        readonly: true,
+                        iommu: true,
+                        ..Default::default()
+                    })
+                }
+            }
+        }
+        if !self.tdx {
+            self.add_pmems(images);
+        }
+        self
+    }
+
     pub fn add_pmem(&mut self, p: &Pmem) -> &mut Self {
         let ps = self.pmems.as_mut().unwrap();
         let pmem_config = PmemConfig {
@@ -570,6 +690,38 @@ mod tests {
         assert_eq!(pmems[0].id.as_deref(), Some(HYP_OS_IMAGE_ID));
         assert_eq!(pmems[1].file, PathBuf::from("/agent.ext4"));
         assert_eq!(pmems[1].id.as_deref(), Some(HYP_AGENT_ID));
+    }
+
+    #[cfg(feature = "tdx")]
+    #[test]
+    fn tdx_config_uses_builtin_virtio_blk_instead_of_pmem() {
+        let mut config = VmConfig::new_tdx("/os.img", "/agent.ext4", "/fw/td-shim.bin");
+        config.set_kernel("/vmlinux".to_string());
+        config.set_vcpus(2);
+        config.set_memory(2048, false);
+        let hv_cfg = config.to_vm_config();
+
+        assert!(config.pmems.as_ref().unwrap().is_empty());
+        let disks = config.disks.as_ref().unwrap();
+        assert_eq!(disks.len(), 2);
+        assert_eq!(disks[0].path.as_ref().unwrap(), &PathBuf::from("/os.img"));
+        assert!(disks[0].readonly && disks[0].iommu);
+        assert_eq!(
+            disks[1].path.as_ref().unwrap(),
+            &PathBuf::from("/agent.ext4")
+        );
+        assert!(disks[1].readonly && disks[1].iommu);
+
+        assert!(config.cmdlines.contains(&"root=/dev/vda".to_string()));
+        assert!(!config.cmdlines.contains(&"root=/dev/pmem0".to_string()));
+        assert!(!config.cmdlines.contains(&"earlyprintk=ttyS0".to_string()));
+        assert!(hv_cfg.platform.as_ref().unwrap().tdx);
+        assert!(hv_cfg.cpus.topology.is_none());
+        assert_eq!(
+            hv_cfg.payload.as_ref().unwrap().firmware.as_ref().unwrap(),
+            &PathBuf::from("/fw/td-shim.bin")
+        );
+        assert!(hv_cfg.balloon.is_none());
     }
 
     #[test]

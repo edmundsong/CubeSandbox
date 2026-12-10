@@ -7,7 +7,7 @@ use cube_hypervisor::config::RateLimiterConfig;
 use serde::{Deserialize, Serialize};
 
 pub const ANNO_DISK: &str = "cube.disk";
-const GUEST_MOUNT_DIR_PREFIX: &str = "/run/blk-cube/vd";
+const GUEST_MOUNT_DIR_PREFIX: &str = "/run/blk-cube";
 pub const MNT_OPT_SRC: &str = "blk-cube-source";
 const FS_TYPE_EXT4: &str = "ext4";
 
@@ -24,21 +24,23 @@ pub struct Disk {
 }
 
 impl Disk {
-    // pmem0 is image
-    pub fn guest_device_name(i: u32) -> String {
-        format!("vd{}", ('a' as u32 + i) as u8 as char)
+    pub fn guest_device_name(mut index: u32) -> String {
+        let mut name = String::from("vd");
+        loop {
+            name.insert(2, char::from(b'a' + (index % 26) as u8));
+            if index < 26 {
+                return name;
+            }
+            index = index / 26 - 1;
+        }
     }
 
     pub fn guest_device_path(i: u32) -> String {
-        format!("/dev/vd{}", ('a' as u32 + i) as u8 as char)
+        format!("/dev/{}", Self::guest_device_name(i))
     }
 
     pub fn guest_mount_point(i: u32) -> String {
-        format!(
-            "{}{}",
-            GUEST_MOUNT_DIR_PREFIX,
-            ('a' as u32 + i) as u8 as char
-        )
+        format!("{}/{}", GUEST_MOUNT_DIR_PREFIX, Self::guest_device_name(i))
     }
 
     pub fn guest_bind_source(&self, i: u32, options: &Option<Vec<String>>) -> String {
@@ -51,11 +53,7 @@ impl Disk {
         options: &Option<Vec<String>>,
         mut subdir: String,
     ) -> String {
-        let base = format!(
-            "{}{}",
-            GUEST_MOUNT_DIR_PREFIX,
-            ('a' as u32 + i) as u8 as char
-        );
+        let base = Self::guest_mount_point(i);
         let mut src = CPath::new(base.as_str());
 
         if let Some(opts) = options {

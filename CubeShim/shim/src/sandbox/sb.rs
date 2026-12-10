@@ -536,13 +536,11 @@ impl SandBox {
         };
         storages.push(shm);
 
-        //pmem
-        for (i, p) in self.conf.pmem.iter().enumerate() {
+        use crate::hypervisor::config::{block_layout, BlockDevice};
+        for (i, p) in self.conf.pmem.iter().enumerate().filter(|_| !self.conf.tdx) {
             if p.placeholder {
                 continue;
             }
-            //let dev_path = p.guest_device_path(i);
-            //let g_mount_point = p.guest_mount_point(i);
             let ps = agent::Storage {
                 driver: Pmem::driver(),
                 source: Pmem::guest_device_path(i as u32),
@@ -557,16 +555,24 @@ impl SandBox {
         }
 
         //disk
-        for (i, d) in self.conf.disk.iter().enumerate() {
-            let ds = agent::Storage {
-                driver: Disk::driver(),
-                source: Disk::guest_device_path(i as u32),
-                fstype: d.fs_type.clone(),
-                mount_point: Disk::guest_mount_point(i as u32),
-                options: d.opt().into(),
-                driver_options: d.driver_opt().into(),
-                ..Default::default()
+        for (slot, device) in block_layout(self.conf.tdx, &self.conf.disk, &self.conf.pmem) {
+            let mut ds = match device {
+                BlockDevice::Data(i, d) => agent::Storage {
+                    fstype: d.fs_type.clone(),
+                    mount_point: Disk::guest_mount_point(i as u32),
+                    options: d.opt().into(),
+                    driver_options: d.driver_opt().into(),
+                    ..Default::default()
+                },
+                BlockDevice::Image(index, image) => agent::Storage {
+                    fstype: image.fs_type.clone(),
+                    mount_point: Pmem::guest_mount_point(index as u32),
+                    options: vec!["ro".to_owned()].into(),
+                    ..Default::default()
+                },
             };
+            ds.driver = Disk::driver();
+            ds.source = Disk::guest_device_path(slot);
             storages.push(ds);
         }
 
@@ -927,12 +933,27 @@ impl SandBox {
     }
 
     pub async fn prepare_resource(&mut self) -> CResult<VmConfig> {
-        let mut vc = VmConfig::new(&self.conf.os_image_path, &self.conf.agent_path);
+        let mut vc = if self.conf.tdx {
+            if !cfg!(feature = "tdx") {
+                return Err("TDX requested via cube.vm.tdx=true, but shim was built without the 'tdx' feature".to_string());
+            }
+            if self.conf.app_snapshot_create || self.conf.app_snapshot_restore {
+                return Err("TDX requires a fresh cold boot".to_string());
+            }
+            let fw = self
+                .conf
+                .firmware_path
+                .as_deref()
+                .unwrap_or(crate::hypervisor::config::DEFAULT_TDX_FIRMWARE_PATH);
+            VmConfig::new_tdx(&self.conf.os_image_path, &self.conf.agent_path, fw)
+        } else {
+            VmConfig::new(&self.conf.os_image_path, &self.conf.agent_path)
+        };
         vc.set_kernel(self.conf.kernel.clone())
             .set_vcpus(self.conf.vm_res.cpu)
             .set_memory(self.conf.vm_res.memory, false)
             .add_nets(&self.conf.net)?
-            .add_disks(&self.conf.disk)
+            .add_storage(&self.conf.disk, &self.conf.pmem)
             .add_virtiofs(&self.conf.virtiofs)
             .add_vsock(self.id.clone());
 
@@ -959,9 +980,6 @@ impl SandBox {
         if !self.is_legacy_cgroup_mode() {
             vc.add_cmdline("agent.unified_cgroup_hierarchy=true".to_string());
         }
-
-        // Add externally passed pmem
-        vc.add_pmems(&self.conf.pmem);
 
         // Check if extra kernel parameters conflict with existing ones
         if !self.conf.extra_kernel_params.is_empty() {
@@ -1039,6 +1057,9 @@ impl SandBox {
     }
 
     fn by_snapshot(&self) -> bool {
+        if self.conf.tdx {
+            return false;
+        }
         let anno = self.spec.annotations().as_ref().unwrap();
         if anno.contains_key(config::ANNO_SNAPSHOT_DISABLE) {
             return false;
@@ -2311,6 +2332,129 @@ mod tests {
     fn new_ut_sandbox() -> SandBox {
         let (tx, _) = channel::<(String, Box<dyn MessageDyn>)>(128);
         SandBox::new("ut".to_string(), Log::default(), false, tx)
+    }
+
+    #[cfg(feature = "tdx")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "requires a TDX host, Cube guest images and a BusyBox ext4 rootfs"]
+    async fn tdx_container_lifecycle() {
+        use nix::sys::stat::Mode;
+        use tokio::io::AsyncReadExt;
+
+        let id = format!("tdxsmoke{:012}", std::process::id());
+        let cid = format!("{id}app");
+        let vm_dir = std::path::Path::new(super::utils::VM_PATH).join(&id);
+        let image = |key| {
+            std::fs::canonicalize(std::env::var(key).expect(key))
+                .expect(key)
+                .to_str()
+                .unwrap()
+                .to_owned()
+        };
+        let rootfs = serde_json::json!([{
+            "file": image("TDX_ROOTFS"), "fs_type": "ext4", "source_dir": "/",
+            "discard_writes": true, "id": "pmem-cubebox-image-0"
+        }]);
+        let mut spec = oci_spec::runtime::Spec::default();
+        spec.set_annotations(Some(HashMap::from([
+            (config::ANNO_VM_TDX.into(), "true".into()),
+            (
+                config::ANNO_VM_RES.into(),
+                r#"{"cpu":2,"memory":1024}"#.into(),
+            ),
+            (config::ANNO_VM_FIRMWARE.into(), image("TDX_FIRMWARE")),
+            (config::ANNO_VM_KERNEL.into(), image("TDX_KERNEL")),
+            (config::ANNO_VM_OS_IMAGE.into(), image("TDX_OS")),
+            (config::ANNO_VM_AGENT.into(), image("TDX_AGENT")),
+            (crate::sandbox::pmem::ANNO_PMEM.into(), rootfs.to_string()),
+        ])));
+        let process = spec.process_mut().as_mut().unwrap();
+        process.set_terminal(Some(false));
+        process.set_args(Some(vec![
+            "/bin/busybox".into(),
+            "sleep".into(),
+            "60".into(),
+        ]));
+        let trace = Trace::extract(&HashMap::new(), &id);
+        let (tx, _events) = channel(128);
+        let mut sb = SandBox::new(id, Log::default(), true, tx);
+        assert!(!vm_dir.exists());
+        sb.init(spec.clone()).unwrap();
+        let source = sb.conf.pmem[0].guest_bind_source(0);
+        spec.root_mut().as_mut().unwrap().set_path(source.into());
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            sb.create_sandbox(&trace).await?;
+            let info = ContainerInfo {
+                id: cid.clone(),
+                ..Default::default()
+            };
+            sb.create_container(cid.clone(), spec.clone(), info, &trace)
+                .await?;
+            sb.start_container(&cid, &trace).await?;
+            let exec_id = format!("{cid}exec");
+            let output = vm_dir.join("stdout");
+            nix::unistd::mkfifo(&output, Mode::S_IRUSR | Mode::S_IWUSR)?;
+            let mut reader = tokio::net::unix::pipe::OpenOptions::new().open_receiver(&output)?;
+            let tty = super::Tty {
+                stdout: output.to_str().unwrap().to_owned(),
+                ..Default::default()
+            };
+            let mut command = oci_spec::runtime::Process::default();
+            command.set_args(Some(vec![
+                "/bin/busybox".into(),
+                "sh".into(),
+                "-c".into(),
+                "echo cube-tdx-ok; exit 37".into(),
+            ]));
+            sb.exec_container(&cid, &exec_id, tty, command).await?;
+            sb.start_exec(&cid, &exec_id).await?;
+            let (status, _) = sb.wait_container(&cid, &exec_id).await?;
+            sb.delete_exec(&cid, &exec_id).await?;
+            let mut stdout = Vec::new();
+            reader.read_to_end(&mut stdout).await?;
+            sb.kill_container(&cid, &String::new(), 9).await?;
+            sb.wait_container(&cid, "").await?;
+            sb.delete_container(&cid).await?;
+            Ok::<_, Box<dyn std::error::Error>>((status, stdout))
+        })
+        .await;
+        let cleanup = sb.destroy_sandbox().await;
+        sb.deinit(spec);
+        let (status, stdout) = outcome.unwrap().unwrap();
+        cleanup.unwrap();
+        assert_eq!(status, 37);
+        assert_eq!(stdout, b"cube-tdx-ok\n");
+    }
+
+    #[test]
+    fn tdx_disk_offset_only_changes_device_path() {
+        assert_eq!(super::Disk::guest_device_path(26), "/dev/vdaa");
+        let mut sb = new_ut_sandbox();
+        sb.conf.disk.push(super::Disk::default());
+        sb.conf.pmem.push(super::Pmem::default());
+        for (tdx, source) in [(false, "/dev/vda"), (true, "/dev/vdc")] {
+            sb.conf.tdx = tdx;
+            if tdx {
+                assert!(!sb.by_snapshot());
+            }
+            let stores = sb.get_storages().unwrap();
+            let disk = stores
+                .iter()
+                .find(|store| store.mount_point == super::Disk::guest_mount_point(0))
+                .unwrap();
+            let app = stores
+                .iter()
+                .find(|store| store.mount_point == super::Pmem::guest_mount_point(0))
+                .unwrap();
+            assert_eq!(app.source, if tdx { "/dev/vdd" } else { "/dev/pmem2" });
+            assert_eq!(app.options.iter().any(|opt| opt == "dax"), !tdx);
+            assert_eq!(disk.source, source);
+            let bind = sb.conf.disk[0].guest_bind_source(0, &None);
+            assert_eq!(
+                std::path::Path::new(&disk.mount_point),
+                std::path::Path::new(&bind)
+            );
+        }
     }
 
     /// Drops the peer so every agent RPC on this client fails immediately.
