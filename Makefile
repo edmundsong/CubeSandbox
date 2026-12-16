@@ -42,7 +42,7 @@ TARGET_ARCH ?= $(shell uname -m | sed 's/^arm64$$/aarch64/')
 # KERNEL_CROSS_COMPILE if your toolchain uses a different prefix).
 KERNEL_TARGET_ARCH ?= $(TARGET_ARCH)
 KERNEL_CONFIG ?= $(ROOT_DIR)/configs/kernel-oc9.$(KERNEL_TARGET_ARCH).config
-KERNEL_OUTPUT_DIR ?= $(ROOT_DIR)/_output/kernel/$(KERNEL_TARGET_ARCH)
+KERNEL_OUTPUT_DIR ?= $(ROOT_DIR)/_output/kernel/$(KERNEL_TARGET_ARCH)$(KERNEL_SUFFIX)
 KERNEL_IMAGE_TARGET ?= vmlinux
 KERNEL_BUILD_JOBS ?=
 KERNEL_CROSS_COMPILE ?=
@@ -186,6 +186,7 @@ help:
 	@printf "  agent-test    Run cube-agent unit tests in Docker\n"
 	@printf "  hypervisor-test Run hypervisor --lib --bins unit tests in Docker\n"
 	@printf "  guest-kernel  Build guest kernel vmlinux/Image (KERNEL_SRC=...; native or cross x86_64<->aarch64)\n"
+	@printf "  guest-kernel-tdx  Build x86_64 TDX guest kernel (KERNEL_SRC=...)\n"
 	@printf "  all           Build all default binaries in Docker\n"
 	@printf "  manual-release Build binaries and package manual update tarball\n"
 	@printf "  clean         Remove local Go/Rust build artifacts (not global caches)\n"
@@ -642,12 +643,15 @@ shim: builder-image
 # KERNEL_SRC is mounted into the builder at /kernel-src; the config is taken
 # from configs/kernel-oc9.$(KERNEL_TARGET_ARCH).config and the resulting Linux kernel image
 # is written to $(KERNEL_OUTPUT_DIR) on the host with name as vmlinux.
-.PHONY: guest-kernel
+.PHONY: guest-kernel guest-kernel-tdx
+guest-kernel-tdx:
+	$(MAKE) guest-kernel KERNEL_TARGET_ARCH=x86_64 KERNEL_SUFFIX=-tdx KERNEL_FRAGMENT=/workspace/configs/kernel-tdx.x86_64.config
+
 guest-kernel: kernel-precheck builder-image
 	@mkdir -p "$(KERNEL_OUTPUT_DIR)"
 	$(MAKE) builder-run \
 		BUILDER_RUN_EXTRA_MOUNTS='-v $(abspath $(KERNEL_SRC)):/kernel-src' \
-		BUILDER_CMD='KERNEL_SRC_DIR=/kernel-src KERNEL_TARGET_ARCH=$(KERNEL_TARGET_ARCH) KERNEL_CONFIG=/workspace/configs/kernel-oc9.$(KERNEL_TARGET_ARCH).config KERNEL_OUTPUT_DIR=/workspace/_output/kernel/$(KERNEL_TARGET_ARCH) KERNEL_CROSS_COMPILE=$(strip $(KERNEL_CROSS_COMPILE)) KERNEL_BUILD_JOBS=$(strip $(KERNEL_BUILD_JOBS)) bash /workspace/scripts/build-kernel.sh'
+		BUILDER_CMD='KERNEL_SRC_DIR=/kernel-src KERNEL_TARGET_ARCH=$(KERNEL_TARGET_ARCH) KERNEL_CONFIG=/workspace/configs/kernel-oc9.$(KERNEL_TARGET_ARCH).config KERNEL_FRAGMENT=$(KERNEL_FRAGMENT) KERNEL_OUTPUT_DIR=/workspace/_output/kernel/$(KERNEL_TARGET_ARCH)$(KERNEL_SUFFIX) KERNEL_CROSS_COMPILE=$(strip $(KERNEL_CROSS_COMPILE)) KERNEL_BUILD_JOBS=$(strip $(KERNEL_BUILD_JOBS)) bash /workspace/scripts/build-kernel.sh'
 
 .PHONY: kernel-precheck
 kernel-precheck:

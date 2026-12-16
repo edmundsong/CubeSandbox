@@ -61,9 +61,20 @@ echo "[kernel] host=${host_arch} target=${KERNEL_TARGET_ARCH} ARCH=${kbuild_arch
 echo "[kernel] src=${KERNEL_SRC_DIR} config=${KERNEL_CONFIG} out=${KERNEL_OUTPUT_DIR}"
 
 install -m 0644 "${KERNEL_CONFIG}" "${KERNEL_OUTPUT_DIR}/.config"
+if [[ -n "${KERNEL_FRAGMENT:-}" ]]; then
+  bash "${KERNEL_SRC_DIR}/scripts/kconfig/merge_config.sh" -m -O "${KERNEL_OUTPUT_DIR}" \
+    "${KERNEL_CONFIG}" "${KERNEL_FRAGMENT}"
+fi
 
 make -C "${KERNEL_SRC_DIR}" O="${KERNEL_OUTPUT_DIR}" \
   ARCH="${kbuild_arch}" CROSS_COMPILE="${cross_compile}" olddefconfig
+
+if [[ -n "${KERNEL_FRAGMENT:-}" ]]; then
+  while IFS= read -r setting || [[ -n "$setting" ]]; do
+    [[ "$setting" == CONFIG_*=* ]] || continue
+    grep -Fxq "$setting" "${KERNEL_OUTPUT_DIR}/.config" || err "missing kernel setting: $setting"
+  done < "$KERNEL_FRAGMENT"
+fi
 
 make -C "${KERNEL_SRC_DIR}" O="${KERNEL_OUTPUT_DIR}" \
   ARCH="${kbuild_arch}" CROSS_COMPILE="${cross_compile}" \
