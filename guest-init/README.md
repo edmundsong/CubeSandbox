@@ -14,10 +14,11 @@ Guest Image embeds `cube-init` as `/sbin/init`. On boot it:
    (CubeShim default), mounts **cgroup2** at `/sys/fs/cgroup`; otherwise mounts
    cgroup v1 subsystems (same semantics as historical cube-agent-as-PID1)
 4. Sets `wrapper_mode=on`
-5. Mounts `/dev/pmem1` → `/run/support` (`ext4,ro,dax`)
+5. Mounts `cube.agent_dev=` at `/run/support` (`ext4,ro`, DAX for pmem).
+   Defaults to `/dev/vdb` for `root=/dev/vda`, otherwise `/dev/pmem1`.
 6. `execvp("/run/support/cube-agent")`
 
-`/dev/pmem1` is the independent `cube-agent.ext4` plane file injected by CubeShim.
+CubeShim injects `cube-agent.ext4` as the second device in both layouts.
 
 ### What cube-init does **not** do
 

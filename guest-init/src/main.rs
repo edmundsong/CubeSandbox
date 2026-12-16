@@ -1,11 +1,7 @@
 // Copyright (c) 2026 Tencent Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Guest PID 1: mount cube-agent.ext4 from /dev/pmem1 and exec cube-agent.
-//!
-//! Topology (fixed):
-//!   /dev/pmem0 = Guest OS image (this binary as /sbin/init)
-//!   /dev/pmem1 = cube-agent.ext4 → mounted at /run/support (ext4,ro,dax)
+//! Guest PID 1: mount the second pmem or virtio disk and exec cube-agent.
 //!
 //! Open-source guest-init intentionally does **not** perform SysCtrl
 //! snapshot handshake (write SYS_START / poll SYS_RESTORE). Product
@@ -41,23 +37,46 @@ fn main() {
         panic!("{}", e);
     }
 
-    if let Err(e) = mount_pmem() {
+    if let Err(e) = mount_agent() {
         panic!("{}", e);
     }
-    println!("mount pmem finish at:{}", start.elapsed().as_millis());
+    println!("mount agent finish at:{}", start.elapsed().as_millis());
     start_agent();
 }
 
-fn mount_pmem() -> Result<()> {
-    let source = Path::new(PMEM_DEV);
+fn agent_mount(cmdline: &str) -> (&str, Option<&'static str>) {
+    if let Some(device) = cmdline
+        .split_ascii_whitespace()
+        .rev()
+        .find_map(|arg| arg.strip_prefix("cube.agent_dev="))
+    {
+        return (device, device.starts_with("/dev/pmem").then_some("dax"));
+    }
+    match cmdline
+        .split_ascii_whitespace()
+        .rev()
+        .find_map(|arg| arg.strip_prefix("root="))
+    {
+        Some("/dev/vda") => ("/dev/vdb", None),
+        _ => (PMEM_DEV, Some("dax")),
+    }
+}
+
+fn mount_agent() -> Result<()> {
+    let cmdline = fs::read_to_string("/proc/cmdline")?;
+    let (device, options) = agent_mount(&cmdline);
+    let source = Path::new(device);
+    if source.parent() != Some(Path::new("/dev")) || source.file_name().is_none() {
+        return Err(anyhow!("invalid agent device: {device}"));
+    }
     let target = Path::new(PMEM_MP);
     let m_type = Some("ext4");
     let flags = MsFlags::MS_RDONLY;
 
     fs::create_dir_all(target).map_err(|e| anyhow!("mkdir {} failed:{}", PMEM_MP, e))?;
 
-    mount(Some(source), target, m_type, flags, Some("dax"))
-        .map_err(|e| anyhow!("mount pmem failed:{}", e))?;
+    mount(Some(source), target, m_type, flags, options)
+        .map_err(|e| anyhow!("mount {} failed:{}", device, e))?;
 
     Ok(())
 }
@@ -72,6 +91,27 @@ fn start_agent() -> ! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agent_disk_matches_root() {
+        assert_eq!(
+            agent_mount("cube.agent_dev=/dev/vdc root=/dev/vda1"),
+            ("/dev/vdc", None)
+        );
+        assert_eq!(
+            agent_mount("root=/dev/vda cube.agent_dev=/dev/pmem2"),
+            ("/dev/pmem2", Some("dax"))
+        );
+        assert_eq!(agent_mount("root=/dev/vda ro"), ("/dev/vdb", None));
+        for cmdline in [
+            "",
+            "root=/dev/pmem0",
+            "root=/dev/vda1",
+            "root=/dev/vda root=/dev/pmem0",
+        ] {
+            assert_eq!(agent_mount(cmdline), (PMEM_DEV, Some("dax")));
+        }
+    }
 
     #[test]
     fn agent_exec_path_constant() {
