@@ -27,6 +27,42 @@ import (
 	cubeimages "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/images/v1"
 )
 
+func TestCreateSandboxTDX(t *testing.T) {
+	plugin := newTestCubeboxPlugin(t)
+	ctx := context.Background()
+	annotations := map[string]string{constants.AnnotationsVMTDX: "false"}
+	flow := &workflow.CreateContext{ReqInfo: &cubebox.RunCubeSandboxRequest{
+		InstanceType: cubebox.InstanceType_cubebox.String(),
+		Annotations:  annotations,
+	}}
+	opts, err := plugin.CreateSandbox(ctx, flow)
+	require.NoError(t, err)
+	ordinary := applySpecOpts(t, ctx, opts).Annotations
+	require.NotContains(t, ordinary, constants.AnnotationsVMTDX)
+	require.Equal(t, plugin.artifactPaths.SharedKernelPath, ordinary[constants.AnnotationsVMKernelPath])
+	annotations[constants.AnnotationsVMTDX] = "true"
+	annotations[constants.AnnotationsVMFirmwarePath] = "/request/firmware"
+	_, err = plugin.CreateSandbox(ctx, flow)
+	require.ErrorContains(t, err, "tdx/td-shim.bin")
+	dir := filepath.Join(plugin.config.BasePath, "tdx")
+	for _, name := range []string{"td-shim.bin", "vmlinux", "cube-guest-image-cpu.img", "cube-agent.ext4"} {
+		writeTestFile(t, filepath.Join(dir, name), []byte("fixture"))
+	}
+	opts, err = plugin.CreateSandbox(ctx, flow)
+	require.NoError(t, err)
+	got := applySpecOpts(t, ctx, opts).Annotations
+	require.Equal(t, "true", got["cube.vm.tdx"])
+	require.Equal(t, "true", got[constants.AnnotationSnapshotDisable])
+	require.Equal(t, filepath.Join(dir, "td-shim.bin"), got["cube.vm.firmware.path"])
+	require.Equal(t, filepath.Join(dir, "vmlinux"), got["cube.vm.kernel.path"])
+	require.Equal(t, filepath.Join(dir, "cube-guest-image-cpu.img"), got["cube.vm.os-image.path"])
+	require.Equal(t, filepath.Join(dir, "cube-agent.ext4"), got["cube.vm.agent.path"])
+	annotations[constants.MasterAnnotationsAppSnapshotCreate] = "true"
+	annotations[constants.MasterAnnotationAppSnapshotTemplateID] = "template"
+	_, err = plugin.CreateSandbox(ctx, flow)
+	require.ErrorContains(t, err, "cold boot")
+}
+
 func TestCreateSandboxCreateSnapshotRefreshesArtifactKernel(t *testing.T) {
 	t.Parallel()
 

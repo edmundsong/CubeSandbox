@@ -299,6 +299,8 @@ const (
 	AnnotationsRuntimeCfgPath     = "cube.runtime.config.path"
 	AnnotationsVMOSImagePath      = "cube.vm.os-image.path"
 	AnnotationsVMKernelPath       = "cube.vm.kernel.path"
+	AnnotationsVMTDX              = "cube.vm.tdx"
+	AnnotationsVMFirmwarePath     = "cube.vm.firmware.path"
 	AnnotationsVMAgentPath        = "cube.vm.agent.path"
 	AnnotationsRootfsWritableKey  = "cube.rootfs.wlayer.path"
 	AnnotationsRootfsWlayerSubdir = "cube.rootfs.wlayer.subdir"

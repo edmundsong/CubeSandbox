@@ -146,6 +146,14 @@ func (e *cubeboxInstancePlugin) CreateSandbox(ctx context.Context, flowOpts *wor
 	specOpts = append(specOpts, replaceDevMounts()...)
 	realReq := flowOpts.ReqInfo
 
+	tdx := realReq.GetAnnotations()[constants.AnnotationsVMTDX]
+	if tdx != "" && tdx != "true" && tdx != "false" {
+		return nil, ret.Err(errorcode.ErrorCode_InvalidParamFormat, "cube.vm.tdx must be true or false")
+	}
+	if tdx == "true" && (flowOpts.IsCreateSnapshot() || flowOpts.WantsSnapshotRestore() || flowOpts.IsColdBootFromSnapshot() || flowOpts.IsRestart) {
+		return nil, ret.Err(errorcode.ErrorCode_PreConditionFailed, "TDX requires a fresh cold boot")
+	}
+
 	for _, c := range realReq.Containers {
 		if c.GetImage().GetStorageMedia() == cubeimages.ImageStorageMediaType_ext4.String() {
 			specOpts = append(specOpts, e.genPmemOpt(ctx, c.GetImage().GetImage()))
@@ -387,6 +395,22 @@ func (e *cubeboxInstancePlugin) CreateSandbox(ctx context.Context, flowOpts *wor
 		}
 	}
 
+	if tdx == "true" {
+		for _, artifact := range []struct{ key, name string }{
+			{constants.AnnotationsVMFirmwarePath, "td-shim.bin"},
+			{constants.AnnotationsVMKernelPath, "vmlinux"},
+			{constants.AnnotationsVMOSImagePath, "cube-guest-image-cpu.img"},
+			{constants.AnnotationsVMAgentPath, "cube-agent.ext4"},
+		} {
+			path := filepath.Join(e.config.BasePath, "tdx", artifact.name)
+			info, err := os.Stat(path)
+			if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+				return nil, ret.Errorf(errorcode.ErrorCode_PreConditionFailed, "missing or invalid TDX artifact: %s", path)
+			}
+			annotations[artifact.key] = path
+		}
+		annotations[constants.AnnotationsVMTDX] = "true"
+	}
 	if log.IsDebug() {
 		logEntry.WithFields(CubeLog.Fields{
 			"annotations": annotations,
