@@ -2022,23 +2022,42 @@ pub fn start(s: Arc<Mutex<Sandbox>>, server_address: &str) -> Result<TtrpcServer
     Ok(server)
 }
 
+#[cfg(target_arch = "x86_64")]
+fn is_tdx_guest() -> bool {
+    use std::arch::x86_64::{__cpuid, __cpuid_count};
+    if unsafe { __cpuid(0) }.eax < 0x21 {
+        return false;
+    }
+    let leaf = unsafe { __cpuid_count(0x21, 0) };
+    leaf.ebx.to_le_bytes() == *b"Inte"
+        && leaf.edx.to_le_bytes() == *b"lTDX"
+        && leaf.ecx.to_le_bytes() == *b"    "
+}
+
 pub fn notify_vsock_server_ready() -> Result<()> {
+    const SYS_VSOCK_SERVER: u8 = 1 << 3;
     #[cfg(target_arch = "x86_64")]
     {
-        let port: u16 = 0x680;
-        let data: u8 = 0x8;
-        let ret = unsafe { libc::ioperm(port as u64, 5, 1) };
+        const SYS_CTRL_PORT: u16 = 0x680;
+        if is_tdx_guest() {
+            return OpenOptions::new()
+                .write(true)
+                .open("/dev/port")?
+                .write_all_at(&[SYS_VSOCK_SERVER], u64::from(SYS_CTRL_PORT))
+                .context("notify vsock ready through the TDX guest kernel");
+        }
+        let ret = unsafe { libc::ioperm(u64::from(SYS_CTRL_PORT), 1, 1) };
         if ret != 0 {
             return Err(anyhow!(
                 "ioperm for vsock server ready notify port 0x{:x} failed: {}",
-                port,
+                SYS_CTRL_PORT,
                 std::io::Error::last_os_error()
             ));
         }
-        let mut ioport = x86_64::instructions::port::Port::new(port);
+        let mut ioport = x86_64::instructions::port::Port::new(SYS_CTRL_PORT);
 
         unsafe {
-            ioport.write(data);
+            ioport.write(SYS_VSOCK_SERVER);
         }
     }
 
@@ -2046,7 +2065,6 @@ pub fn notify_vsock_server_ready() -> Result<()> {
     {
         const SYS_CTRL_MMIO_ADDR: libc::off_t = 0x0903_0000;
         const SYS_CTRL_MMIO_SIZE: usize = 0x1000;
-        const SYS_VSOCK_SERVER: u8 = 1 << 3;
 
         let dev_mem = OpenOptions::new()
             .read(true)
