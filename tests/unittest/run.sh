@@ -110,6 +110,7 @@ WITH_TESTS=(
 	"cube-lifecycle-manager|Go|0|make builder-run BUILDER_CMD='cd /workspace/cube-lifecycle-manager && go mod download && go test ./...'"
 	"cube-api|Rust|0|make cube-api-test"
 	"shim|Rust|0|make shim-test"
+	"guest-init|Rust|0|make guest-init-test"
 	"agent|Rust|1|make builder-run BUILDER_CMD='cd /workspace/agent && make test'"
 	"cube-proxy|Lua|0|make cube-proxy-test"
 	# cubelog runs on the host with -race (needs CGO + gcc); cubedb is pure Go.
@@ -131,7 +132,7 @@ WITH_TESTS=(
 	# needs a full VM (OS disk images, sudo/ip networking, VFIO, windows guest).
 	# The root package command does not execute workspace member tests, so run
 	# block_util explicitly. Runtime-KVM tests run in `hypervisor-kvm` below.
-	"hypervisor|Rust|1|make builder-run BUILDER_CMD='cd /workspace/hypervisor && cargo test --features kvm --lib --bins && cargo test -p block_util --lib'"
+	"hypervisor|Rust|1|make hypervisor-test"
 	# Shell-only test; no builder or KVM needed.
 	"cubeegress|Shell|0|bash CubeEgress/tests/cube-egress-iptables-init_test.sh"
 )

@@ -177,6 +177,7 @@ help:
 	@printf "  cube-api-test Run CubeAPI unit tests in Docker\n"
 	@printf "  cubeops-test  Run CubeOps unit tests in Docker\n"
 	@printf "  shim-test     Run CubeShim unit tests in Docker\n"
+	@printf "  guest-init-test Run guest-init unit tests in Docker\n"
 	@printf "  cubelog-test  Run cubelog unit tests on the host\n"
 	@printf "  cubedb-test   Run CubeDB unit tests on the host\n"
 	@printf "  blobstore-test Run pkgs/blobstore unit tests on the host\n"
@@ -561,7 +562,11 @@ cube-api-test: builder-image
 
 .PHONY: shim-test
 shim-test: builder-image
-	$(MAKE) builder-run BUILDER_CMD='cd /workspace/CubeShim && make test'
+	$(MAKE) builder-run BUILDER_CMD='cd /workspace/CubeShim && make test TARGET_ARCH=$(TARGET_ARCH)'
+
+.PHONY: guest-init-test
+guest-init-test: builder-image
+	$(MAKE) builder-run BUILDER_CMD='cd /workspace/guest-init && make test'
 
 # cubelog runs on the host with -race (needs CGO + gcc); cubedb is pure Go.
 .PHONY: cubelog-test
@@ -630,12 +635,12 @@ agent-test: builder-image
 # builder; see tests/unittest/run.sh hypervisor-kvm for runtime-KVM tests.
 .PHONY: hypervisor-test
 hypervisor-test: builder-image
-	$(MAKE) builder-run BUILDER_CMD='cd /workspace/hypervisor && cargo test --features kvm --lib --bins && cargo test -p block_util --lib'
+	$(MAKE) builder-run BUILDER_CMD='cd /workspace/hypervisor && cargo test --features kvm $(if $(filter x86_64 amd64,$(TARGET_ARCH)),--features tdx) --lib --bins && cargo test -p block_util --lib $(if $(filter x86_64 amd64,$(TARGET_ARCH)),&& cargo test -p arch -p vmm --features kvm --features tdx --lib tdx)'
 
 .PHONY: shim
 shim: builder-image
 	@mkdir -p "$(OUTPUT_DIR)"
-	$(MAKE) builder-run BUILDER_CMD='mkdir -p /workspace/_output/bin && cd /workspace/CubeShim && cargo build --release --locked && install -m 0755 /workspace/CubeShim/target/release/containerd-shim-cube-rs /workspace/_output/bin/containerd-shim-cube-rs && install -m 0755 /workspace/CubeShim/target/release/cube-runtime /workspace/_output/bin/cube-runtime'
+	$(MAKE) builder-run BUILDER_CMD='mkdir -p /workspace/_output/bin && cd /workspace/CubeShim && make all TARGET_ARCH=$(TARGET_ARCH) && install -m 0755 /workspace/CubeShim/target/release/containerd-shim-cube-rs /workspace/_output/bin/containerd-shim-cube-rs && install -m 0755 /workspace/CubeShim/target/release/cube-runtime /workspace/_output/bin/cube-runtime'
 
 # Build a guest kernel image (vmlinux for x86_64, Image for aarch64) from an external kernel source tree.
 #   make guest-kernel KERNEL_SRC=/path/to/linux                            # native build for the host arch

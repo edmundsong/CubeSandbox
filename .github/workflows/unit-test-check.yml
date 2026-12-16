@@ -23,6 +23,7 @@ on:
       - 'CubeEgress/**'
       - 'cubecow/**'
       - 'agent/**'
+      - 'guest-init/**'
       - 'hypervisor/**'
       - 'examples/volume/s3/**'
       - 'examples/volume/nfs/**'
@@ -53,6 +54,7 @@ on:
       - 'CubeEgress/**'
       - 'cubecow/**'
       - 'agent/**'
+      - 'guest-init/**'
       - 'hypervisor/**'
       - 'examples/volume/s3/**'
       - 'examples/volume/nfs/**'
@@ -86,6 +88,7 @@ on:
           - cube-lifecycle-manager
           - cubelet
           - agent
+          - guest-init
           - hypervisor
           - volume-s3
           - volume-nfs
@@ -158,6 +161,7 @@ jobs:
             add_component "cube-lifecycle-manager"
             add_component "cubelet"
             add_component "agent"
+            add_component "guest-init"
             add_component "hypervisor"
             add_component "volume-s3"
             add_component "volume-nfs"
@@ -186,6 +190,7 @@ jobs:
               cube-lifecycle-manager) add_component "cube-lifecycle-manager" ;;
               cubelet) add_component "cubelet" ;;
               agent) add_component "agent" ;;
+              guest-init) add_component "guest-init" ;;
               hypervisor) add_component "hypervisor" ;;
               volume-s3) add_component "volume-s3" ;;
               volume-nfs) add_component "volume-nfs" ;;
@@ -320,6 +325,9 @@ jobs:
                 agent/*)
                   add_component "agent"
                   ;;
+                guest-init/*)
+                  add_component "guest-init"
+                  ;;
                 hypervisor/*)
                   add_component "hypervisor"
                   ;;
@@ -375,6 +383,7 @@ jobs:
                     elif . == "cubelet" then "Cubelet"
                     elif . == "cubevs" then "CubeVS"
                     elif . == "agent" then "Agent"
+                    elif . == "guest-init" then "Guest Init"
                     elif . == "hypervisor" then "Hypervisor"
                     elif . == "volume-s3" then "S3 Volume Plugin"
                     elif . == "volume-nfs" then "NFS Volume Plugin"
@@ -402,6 +411,7 @@ jobs:
                     elif . == "cubelet" then "cubelet-test"
                     elif . == "cubevs" then "cubevs-test"
                     elif . == "agent" then "agent-test"
+                    elif . == "guest-init" then "guest-init-test"
                     elif . == "hypervisor" then "hypervisor-test"
                     elif . == "volume-s3" then "cube-volume-s3-test"
                     elif . == "volume-nfs" then "cube-volume-nfs-test"
