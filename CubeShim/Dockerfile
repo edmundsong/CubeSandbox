@@ -22,12 +22,11 @@ WORKDIR /workspace
 COPY CubeShim/ /workspace/CubeShim/
 COPY hypervisor/ /workspace/hypervisor/
 
-# Same as root Makefile `shim`: cargo build --release --locked in CubeShim.
 # Generate and validate the capability declaration shipped with the binary.
 RUN set -eux; \
     mkdir -p /out/cube-shim/bin /out/cube-shim/conf; \
     cd /workspace/CubeShim; \
-    cargo build --release --locked; \
+    make all; \
     install -m 0755 target/release/containerd-shim-cube-rs /out/cube-shim/bin/containerd-shim-cube-rs; \
     install -m 0755 target/release/cube-runtime /out/cube-shim/bin/cube-runtime; \
     /out/cube-shim/bin/containerd-shim-cube-rs --print-capabilities > /out/cube-shim/capabilities.json; \

@@ -8,16 +8,18 @@ endif
 UID = $(shell id -u)
 GID = $(shell id -g)
 PWD = $(shell pwd)
+TARGET_ARCH ?= $(shell uname -m)
+TDX_FEATURES := $(if $(filter x86_64 amd64,$(TARGET_ARCH)),--features tdx)
 
 .PHONY: all fmt test
 all:
-	cargo build --release
+	cargo build --release --locked $(TDX_FEATURES)
 
 fmt:
 	cargo fmt
 
 test:
-	cargo test --workspace --locked
+	cargo test --workspace --locked $(TDX_FEATURES)
 
 .PHONY: all-docker
 all-docker:
