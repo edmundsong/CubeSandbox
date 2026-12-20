@@ -44,7 +44,16 @@ bash tests/perf/cubebench.sh run -y 4
 # 将报告写到指定文件
 OUTPUT_MD=/tmp/cubebench-4.3.md \
   bash tests/perf/cubebench.sh run 4.3
+
+# Intel TDX 模式（仅执行冷启动章节 3.2/3.3；4.x 快照/暂停恢复在 TDX 下不支持）
+bash tests/perf/cubebench.sh run -y --tdx 3.2
+
+# Intel TDX + td-shim 直连基准测试（直接驱动 CubeShim，无需 CubeMaster/CubeAPI 集群）
+TDX_DIRECT_TIERS="1:5 5:10" \
+  bash tests/perf/cubebench.sh run --tdx-direct 3.2
 ```
+
+> **TDX 说明：** Intel TDX 仅支持全新冷启动（`cube.vm.tdx=true`），不支持内存快照、回滚、克隆和暂停/恢复。启用 `--tdx` 或 `--tdx-direct` 后，默认仅运行冷启动相关章节，若显式指定 `4.x` 章节脚本会直接报错退出。`--tdx-direct` 会自动探测本机 `td-shim.bin`、`vmlinux`（`_output/kernel/x86_64-tdx/vmlinux`）、TDX 改造版 `cube-guest-image-cpu.img` 与 `cube-agent.ext4` 及容器 rootfs（均可通过 `TDX_FIRMWARE`、`TDX_KERNEL`、`TDX_OS`、`TDX_AGENT`、`TDX_ROOTFS` 覆盖）。
 
 多节点集群示例：
 

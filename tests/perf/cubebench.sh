@@ -76,11 +76,19 @@
 #   bash cubebench.sh 4.1 4.3               # same, "run" may be omitted
 #   bash cubebench.sh run 4                 # run a whole chapter (all 4.x sections)
 #   bash cubebench.sh run -y 4.3            # skip the destructive-run confirmation prompt
+#   bash cubebench.sh run --tdx 3.2         # benchmark Intel TDX cold boot via CubeAPI
+#   bash cubebench.sh run --tdx-direct 3.2  # benchmark Intel TDX + td-shim directly via CubeShim
 #   bash cubebench.sh sections              # list the selectable sections
 #   bash cubebench.sh help
 #
-#   -y, --yes   skip the "destroys ALL sandboxes" confirmation prompt (same as
-#               CUBE_BENCH_YES=1); may appear anywhere among the section ids
+#   -y, --yes     skip the "destroys ALL sandboxes" confirmation prompt (same as
+#                 CUBE_BENCH_YES=1); may appear anywhere among the section ids
+#   --tdx         enable Intel TDX cold-boot mode (same as CUBE_BENCH_TDX=1).
+#                 Disables 4.x snapshot/rollback/clone/pause-resume sections,
+#                 which are unsupported because TDX requires a fresh cold boot.
+#   --tdx-direct  implies --tdx and benchmarks CubeShim + td-shim directly on
+#                 this TDX host (same as CUBE_TDX_DIRECT=1), without requiring
+#                 CubeMaster/CubeAPI or cluster-wide sandbox cleanup.
 #
 # Sections (selectable individually, always reported in this order):
 #   3.2  Cold-Start Latency and Concurrency Scaling
@@ -118,6 +126,17 @@
 #                         terminal and without this opt-in the run aborts rather than assuming consent
 #   CUBE_BENCH_TPL_TIMEOUT  seconds to wait for the test template to reach READY, default 300;
 #                         raise it for a cold image pull or a slow registry
+#   CUBE_BENCH_TDX        set to 1 to enable --tdx mode (cold-boot sections 3.2/3.3 only)
+#   CUBE_TDX_DIRECT       set to 1 to enable --tdx-direct mode (CubeShim + td-shim direct bench)
+#   TDX_FIRMWARE          td-shim binary for --tdx-direct (auto-detected if unset)
+#   TDX_KERNEL            TDX guest vmlinux for --tdx-direct (default: _output/kernel/x86_64-tdx/vmlinux)
+#   TDX_OS                TDX-capable cube-guest-image-cpu.img for --tdx-direct
+#   TDX_AGENT             TDX-capable cube-agent.ext4 for --tdx-direct
+#   TDX_ROOTFS            container ext4 rootfs for --tdx-direct
+#   TDX_CPUS              guest vCPU count for --tdx-direct, default 2
+#   TDX_MEM_MIB           guest memory in MiB for --tdx-direct, default 1024
+#   TDX_DIRECT_TIERS      space-separated "<concurrency>:<total>" tiers for --tdx-direct 3.2,
+#                         default "1:5 5:10 10:20"
 #   CUBE_BENCH_RESET_TIMEOUT  base seconds to wait for a between-section reset to drain, default 60;
 #                         the effective wait adds a per-sandbox budget on top of this floor
 #   CUBE_BENCH_RESET_PER_SANDBOX_MS  extra drain budget per outstanding sandbox in ms, default 150;
@@ -418,6 +437,7 @@ CPU_SYSFS_DIR="${CPU_SYSFS_DIR:-/sys/devices/system/cpu}"
 # This script ships inside the CubeSandbox repository, so cube-bench and the
 # 4.x bench scripts are located relative to it instead of being configured
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." 2>/dev/null && pwd)"
+TDX_SECTIONS="3.2 3.3"
 EXAMPLES_DIR="${REPO_ROOT}/examples/snapshot-rollback-clone"
 
 # Recommended host.quota for a benchmark host; see the PREREQUISITE block above
@@ -524,11 +544,17 @@ run_section() {
 parse_sections() {
 	# Turn the caller's arguments into a canonical, deduplicated section list.
 	# Accepts exact ids ("4.3"), comma separated lists ("3.2,4.1") and chapter
-	# prefixes ("4" selects every 4.x section). Empty input selects everything.
+	# (or cold-boot sections only when CUBE_BENCH_TDX=1).
 	local raw="$*"
 	raw="${raw//,/ }"
 	if [ -z "${raw// /}" ]; then
-		printf '%s\n' "$ALL_SECTIONS"
+		if [ "${CUBE_TDX_DIRECT:-0}" = "1" ]; then
+			printf '3.2\n'
+		elif [ "${CUBE_BENCH_TDX:-0}" = "1" ]; then
+			printf '%s\n' "$TDX_SECTIONS"
+		else
+			printf '%s\n' "$ALL_SECTIONS"
+		fi
 		return 0
 	fi
 
@@ -551,7 +577,21 @@ parse_sections() {
 	local ordered=""
 	for s in $ALL_SECTIONS; do
 		case " $selected " in
-		*" $s "*) ordered="$ordered $s" ;;
+		*" $s "*)
+			if [ "${CUBE_BENCH_TDX:-0}" = "1" ]; then
+				case "$s" in
+				4.*)
+					color_echo "ERROR: section ${s} is not supported with --tdx (TDX requires a fresh cold boot; snapshots, rollback, clone, and pause/resume are unavailable). Supported TDX sections: ${TDX_SECTIONS}" >&2
+					return 1
+					;;
+				esac
+				if [ "${CUBE_TDX_DIRECT:-0}" = "1" ] && [ "$s" = "3.3" ]; then
+					color_echo "ERROR: section 3.3 (cluster density) is not supported with --tdx-direct; use --tdx against CubeAPI/Cubelet or run 3.2" >&2
+					return 1
+				fi
+			fi
+			ordered="$ordered $s"
+			;;
 		esac
 	done
 	printf '%s\n' "${ordered# }"
@@ -573,16 +613,22 @@ cmd_sections() {
 cmd_run() {
 	local orig_pwd sections section need_examples=0 need_cube_bench=0
 	local assume_yes="${CUBE_BENCH_YES:-0}"
+	export CUBE_BENCH_TDX="${CUBE_BENCH_TDX:-0}"
+	export CUBE_TDX_DIRECT="${CUBE_TDX_DIRECT:-0}"
 	orig_pwd="$(pwd)"
 
 	welcome_echo
 
-	# Pull the -y/--yes flag out of the arguments so the rest are section ids.
-	# It has the same effect as CUBE_BENCH_YES=1: skip the destructive-run prompt.
+	# Pull -y/--yes, --tdx, and --tdx-direct out of the arguments so the rest are section ids.
 	local -a rest=()
 	for arg in "$@"; do
 		case "$arg" in
 		-y | --yes) assume_yes=1 ;;
+		--tdx) CUBE_BENCH_TDX=1 ;;
+		--tdx-direct)
+			CUBE_BENCH_TDX=1
+			CUBE_TDX_DIRECT=1
+			;;
 		*) rest+=("$arg") ;;
 		esac
 	done
@@ -592,9 +638,11 @@ cmd_run() {
 	case " $sections " in
 	*" 4."*) need_examples=1 ;;
 	esac
-	case " $sections " in
-	*" 3."*) need_cube_bench=1 ;;
-	esac
+	if [ "$CUBE_TDX_DIRECT" != "1" ]; then
+		case " $sections " in
+		*" 3."*) need_cube_bench=1 ;;
+		esac
+	fi
 
 	# Resolve the report path up front (the script cd's around later) so it can be
 	# announced before the run starts. The default name carries a timestamp so
@@ -618,51 +666,37 @@ cmd_run() {
 	export CUBE_OPS_IP="${CUBE_OPS_IP:-$CUBE_MASTER_IP}"
 	export CUBE_OPS_PORT="${CUBE_OPS_PORT:-3010}"
 
-	# Prove the harness can actually operate BEFORE asking the operator to
-	# authorize a destructive run. If a dependency is missing or cubemaster is
-	# unreachable, the run would fail downstream anyway — but only after the
-	# operator has already typed "yes" to wipe a cluster the harness never runs
-	# against (e.g. the default CUBE_MASTER_IP=127.0.0.1 pointing nowhere on a
-	# real cluster). So check deps and reachability first; both only need the
-	# CUBE_MASTER_IP/PORT defaults resolved just above.
-	require_cmds "${PYTHON_BIN}" awk jq cubemastercli cubeopscli || exit 1
+	if [ "$CUBE_TDX_DIRECT" = "1" ]; then
+		require_cmds "${PYTHON_BIN}" awk jq cargo || exit 1
+		resolve_tdx_direct_assets || exit 1
+	else
+		require_cmds "${PYTHON_BIN}" awk jq cubemastercli cubeopscli || exit 1
 
-	# Talking to CubeMaster is the first thing that can fail on a cluster, where
-	# the default 127.0.0.1 is wrong; say so here instead of failing later on. A
-	# "0" total (NODES_SCANNED 0/0: no healthy Cubelets, or a wrong IP that
-	# answers with an empty cluster) is as unusable as an empty read — creating
-	# the template would fail later with a more confusing error — so treat both
-	# as unreachable and surface the real problem up front.
-	local nodes
-	nodes="$(get_node_count)"
-	if [ -z "$nodes" ] || [ "$nodes" = "0" ]; then
-		color_echo "ERROR: cubemaster at ${CUBE_MASTER_IP}:${CUBE_MASTER_PORT} reported no usable Cubelet nodes; set CUBE_MASTER_IP / CUBE_MASTER_PORT (and check that Cubelets are healthy)" >&2
-		exit 1
-	fi
-	color_echo "cubemaster ${CUBE_MASTER_IP}:${CUBE_MASTER_PORT}, cubelet nodes: ${nodes}"
-
-	# This run is destructive: it destroys ALL sandboxes on EVERY node of the
-	# target cluster, and the default endpoints (CUBE_MASTER_IP=127.0.0.1,
-	# CUBE_API_URL=http://127.0.0.1:3000) can plausibly reach an unintended but
-	# live deployment. So require an explicit opt-in and never treat "no TTY" as
-	# consent: automation must pass -y/--yes or CUBE_BENCH_YES=1 on purpose. With a
-	# TTY and no opt-in, prompt interactively; without a TTY and no opt-in, abort.
-	color_echo "WARNING: this run will destroy ALL existing sandboxes on every node of ${CUBE_MASTER_IP}:${CUBE_MASTER_PORT}" >&2
-	if [ "$assume_yes" != "1" ]; then
-		if [ ! -t 0 ]; then
-			color_echo "ERROR: refusing to run destructively without a terminal; pass -y/--yes or set CUBE_BENCH_YES=1 to opt in" >&2
+		local nodes
+		nodes="$(get_node_count)"
+		if [ -z "$nodes" ] || [ "$nodes" = "0" ]; then
+			color_echo "ERROR: cubemaster at ${CUBE_MASTER_IP}:${CUBE_MASTER_PORT} reported no usable Cubelet nodes; set CUBE_MASTER_IP / CUBE_MASTER_PORT (and check that Cubelets are healthy)" >&2
 			exit 1
 		fi
-		local reply
-		printf 'Type "yes" to continue: ' >&2
-		read -r reply
-		if [ "$reply" != "yes" ]; then
-			color_echo "ERROR: aborted by user (expected \"yes\", got \"${reply}\")" >&2
-			exit 1
-		fi
-	fi
+		color_echo "cubemaster ${CUBE_MASTER_IP}:${CUBE_MASTER_PORT}, cubelet nodes: ${nodes}"
 
-	check_host_quota
+		color_echo "WARNING: this run will destroy ALL existing sandboxes on every node of ${CUBE_MASTER_IP}:${CUBE_MASTER_PORT}" >&2
+		if [ "$assume_yes" != "1" ]; then
+			if [ ! -t 0 ]; then
+				color_echo "ERROR: refusing to run destructively without a terminal; pass -y/--yes or set CUBE_BENCH_YES=1 to opt in" >&2
+				exit 1
+			fi
+			local reply
+			printf 'Type "yes" to continue: ' >&2
+			read -r reply
+			if [ "$reply" != "yes" ]; then
+				color_echo "ERROR: aborted by user (expected \"yes\", got \"${reply}\")" >&2
+				exit 1
+			fi
+		fi
+
+		check_host_quota
+	fi
 
 	# CUBE_MASTER_IP / CUBE_MASTER_PORT were already defaulted above (before the
 	# reachability probe), so only the CubeProxy/CubeAPI vars remain here.
@@ -688,7 +722,7 @@ cmd_run() {
 	# this host actually runs Cubelet). Otherwise fall back to the cluster-wide
 	# destroy, which at least covers every currently-healthy node.
 	USE_CUBECLI=0
-	if [ "$nodes" = "1" ] && [ -r "$CUBELET_CONF" ] && command -v cubecli >/dev/null 2>&1; then
+	if [ "$CUBE_TDX_DIRECT" != "1" ] && [ "${nodes:-}" = "1" ] && [ -r "$CUBELET_CONF" ] && command -v cubecli >/dev/null 2>&1; then
 		local total_nodes
 		total_nodes="$(get_total_node_count)"
 		if [ "$total_nodes" = "1" ]; then
@@ -739,26 +773,25 @@ cmd_run() {
 	TO_MD="$WORK_DIR/to_md.py"
 	write_to_md_py "$TO_MD"
 
-	# Reset before building the template, and honor the status like every
-	# section-level env_reset does. Ignoring it here would let a stuck destroy or
-	# an undrained straggler leave the cluster dirty while the template is built
-	# and section 1 runs, so a drain failure that clears before section 1 would
-	# still have measured against contaminated state — contrary to the script's
-	# "refuse to measure against a dirty cluster" guarantee.
-	if ! env_reset; then
-		color_echo "ERROR: initial cluster reset failed: ${SECTION_FAIL_REASON:-unknown}" >&2
-		exit 1
-	fi
+	if [ "$CUBE_TDX_DIRECT" = "1" ]; then
+		CUBE_TEMPLATE_IMAGE="${TDX_ROOTFS}"
+		CUBE_TEMPLATE_ID="tdx-direct"
+	else
+		if ! env_reset; then
+			color_echo "ERROR: initial cluster reset failed: ${SECTION_FAIL_REASON:-unknown}" >&2
+			exit 1
+		fi
 
-	CUBE_TEMPLATE_IMAGE="${CUBE_TEMPLATE_IMAGE:-cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/sandbox-code:latest}"
-	CUBE_TEMPLATE_ID="$(create_tpl "${CUBE_TEMPLATE_IMAGE}")"
-	export CUBE_TEMPLATE_ID
-	if [ -z "$CUBE_TEMPLATE_ID" ] || [ "$CUBE_TEMPLATE_ID" = "null" ]; then
-		color_echo "ERROR: failed to create template from ${CUBE_TEMPLATE_IMAGE}" >&2
-		exit 1
-	fi
+		CUBE_TEMPLATE_IMAGE="${CUBE_TEMPLATE_IMAGE:-cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/sandbox-code:latest}"
+		CUBE_TEMPLATE_ID="$(create_tpl "${CUBE_TEMPLATE_IMAGE}")"
+		export CUBE_TEMPLATE_ID
+		if [ -z "$CUBE_TEMPLATE_ID" ] || [ "$CUBE_TEMPLATE_ID" = "null" ]; then
+			color_echo "ERROR: failed to create template from ${CUBE_TEMPLATE_IMAGE}" >&2
+			exit 1
+		fi
 
-	wait_status_to_ready "${CUBE_TEMPLATE_ID}" || exit 1
+		wait_status_to_ready "${CUBE_TEMPLATE_ID}" || exit 1
+	fi
 
 	# Section titles and measured data are appended to $OUTPUT_MD (truncated at startup)
 
@@ -775,6 +808,10 @@ cmd_run() {
 		for section in $sections; do
 			echo "- **$(section_title "$section")**: $(section_summary "$section")"
 		done
+		if [ "${CUBE_BENCH_TDX:-0}" = "1" ]; then
+			echo ""
+			echo "> **Intel TDX mode enabled**: only cold-boot sections are executed. Snapshot, Rollback, Clone, and Pause/Resume (4.1–4.6) are excluded because TDX requires a fresh cold boot."
+		fi
 		echo ""
 	} | tee -a "$OUTPUT_MD"
 
@@ -797,6 +834,17 @@ cmd_run() {
 		echo "| Test Image | ${CUBE_TEMPLATE_IMAGE} |"
 		echo "| Template ID | ${CUBE_TEMPLATE_ID} |"
 		echo "| Writable Layer Size | 1G |"
+		if [ "${CUBE_BENCH_TDX:-0}" = "1" ]; then
+			if [ "${CUBE_TDX_DIRECT:-0}" = "1" ]; then
+				echo "| TDX Mode | direct (CubeShim + td-shim, ${TDX_CPUS} vCPU, ${TDX_MEM_MIB} MiB) |"
+				echo "| TDX Firmware | ${TDX_FIRMWARE} |"
+				echo "| TDX Kernel | ${TDX_KERNEL} |"
+				echo "| TDX Guest OS | ${TDX_OS} |"
+				echo "| TDX Agent | ${TDX_AGENT} |"
+			else
+				echo "| TDX Mode | enabled (cube.vm.tdx=true via CubeAPI) |"
+			fi
+		fi
 		echo "| Expose Ports | 49999, 49983 |"
 		echo "| Probe Port | 49999 |"
 		echo "| Cube CA | false |"
@@ -818,15 +866,16 @@ cmd_run() {
 		fi
 	done
 
-	env_reset
+	if [ "$CUBE_TDX_DIRECT" != "1" ]; then
+		env_reset
+	fi
 
 	color_echo "report: $OUTPUT_MD"
 	cat "$OUTPUT_MD"
 
-	# env_reset only clears sandboxes; the 4.x snapshot/clone runs leave templates
-	# and snapshots behind that this script does not track, so tell the operator
-	# to sweep them manually rather than silently accumulating them across runs
-	color_echo "HINT: leftover templates/snapshots (tpl/snap) created by the 4.x runs may remain; review and clean them up manually"
+	if [ "$need_examples" -eq 1 ]; then
+		color_echo "HINT: leftover templates/snapshots (tpl/snap) created by the 4.x runs may remain; review and clean them up manually"
+	fi
 }
 
 # ---------------------------------------------------------------------------
@@ -839,32 +888,34 @@ section_3_2() {
 	# Remove stale reports in the current directory only; no -r since these are files
 	rm -f ./*.json
 
-	# No warmup (-w): cube-bench folds the warmup wall time into total_time_s /
-	# throughput_qps, and in create-only mode the warmup sandboxes are never
-	# deleted, so they would both distort the amortized/throughput columns and
-	# push print_sandbox_count above the reported request count. This section
-	# also measures cold-start latency, which warmed connections would mask.
-	# Track tier failures like the 4.x sections do, but note cube-bench exits
-	# non-zero whenever ANY single request errored (main.go: os.Exit(1) on
-	# hasErrors), so a tier that created 19 of 20 sandboxes still counts as
-	# "failed" here. The JSON report is written regardless and carries valid rows,
-	# so a per-tier non-zero exit only flags the tier as incomplete, not empty.
-	local failed=0 total=4
-	env_reset || return 1
-	run_cube_bench -c 1 -n 20 -m create-only -o report_c1.json || failed=$((failed + 1))
-	print_sandbox_count
+	local failed=0 total=0
+	if [ "${CUBE_TDX_DIRECT:-0}" = "1" ]; then
+		local tiers="${TDX_DIRECT_TIERS:-1:5 5:10 10:20}"
+		local tier conc cnt
+		for tier in $tiers; do
+			conc="${tier%%:*}"
+			cnt="${tier##*:}"
+			total=$((total + 1))
+			run_tdx_direct_bench -c "$conc" -n "$cnt" -o "report_c${conc}.json" || failed=$((failed + 1))
+		done
+	else
+		total=4
+		env_reset || return 1
+		run_cube_bench -c 1 -n 20 -m create-only -o report_c1.json || failed=$((failed + 1))
+		print_sandbox_count
 
-	env_reset || return 1
-	run_cube_bench -c 10 -n 200 -m create-only -o report_c10.json || failed=$((failed + 1))
-	print_sandbox_count
+		env_reset || return 1
+		run_cube_bench -c 10 -n 200 -m create-only -o report_c10.json || failed=$((failed + 1))
+		print_sandbox_count
 
-	env_reset || return 1
-	run_cube_bench -c 20 -n 300 -m create-only -o report_c20.json || failed=$((failed + 1))
-	print_sandbox_count
+		env_reset || return 1
+		run_cube_bench -c 20 -n 300 -m create-only -o report_c20.json || failed=$((failed + 1))
+		print_sandbox_count
 
-	env_reset || return 1
-	run_cube_bench -c 50 -n 500 -m create-only -o report_c50.json || failed=$((failed + 1))
-	print_sandbox_count
+		env_reset || return 1
+		run_cube_bench -c 50 -n 500 -m create-only -o report_c50.json || failed=$((failed + 1))
+		print_sandbox_count
+	fi
 
 	shopt -s nullglob
 	local reports=(./*.json)
@@ -1172,13 +1223,98 @@ print_sandbox_count() {
 	color_echo "SANDBOX_COUNT: $(get_sandbox_count)"
 }
 
+first_existing_file() {
+	local p
+	for p in "$@"; do
+		if [ -n "$p" ] && [ -f "$p" ] && [ -s "$p" ]; then
+			printf '%s\n' "$p"
+			return 0
+		fi
+	done
+	return 1
+}
+
+resolve_tdx_direct_assets() {
+	local base_path="${CUBE_BASE_PATH:-/usr/local/services/cubetoolbox}"
+	export TDX_CPUS="${TDX_CPUS:-2}"
+	export TDX_MEM_MIB="${TDX_MEM_MIB:-1024}"
+
+	if [ -z "${TDX_FIRMWARE:-}" ]; then
+		TDX_FIRMWARE="$(first_existing_file \
+			"${base_path}/tdx/td-shim.bin" \
+			"${REPO_ROOT}/_output/tdx/td-shim.bin" \
+			"${REPO_ROOT}/_output/tdx-test/td-shim.bin" || true)"
+	fi
+	if [ -z "${TDX_KERNEL:-}" ]; then
+		TDX_KERNEL="$(first_existing_file \
+			"${base_path}/tdx/vmlinux" \
+			"${REPO_ROOT}/_output/kernel/x86_64-tdx/vmlinux" || true)"
+	fi
+	if [ -z "${TDX_OS:-}" ]; then
+		TDX_OS="$(first_existing_file \
+			"${base_path}/tdx/cube-guest-image-cpu.img" \
+			"${REPO_ROOT}/_output/tdx/cube-guest-image-cpu.img" \
+			"${REPO_ROOT}/_output/tdx-test/cube-guest-image-cpu.img" \
+			"${base_path}/cube-image/cube-guest-image-cpu.img" || true)"
+	fi
+	if [ -z "${TDX_AGENT:-}" ]; then
+		TDX_AGENT="$(first_existing_file \
+			"${base_path}/tdx/cube-agent.ext4" \
+			"${REPO_ROOT}/_output/tdx/cube-agent.ext4" \
+			"${REPO_ROOT}/_output/tdx-test/cube-agent.ext4" \
+			"${REPO_ROOT}/_output/cube-agent/cube-agent.ext4" \
+			"${base_path}/cube-agent/cube-agent.ext4" || true)"
+	fi
+	if [ -z "${TDX_ROOTFS:-}" ]; then
+		shopt -s nullglob
+		local prod_ext4=("${base_path}"/cubebox_os_image/*/*.ext4)
+		shopt -u nullglob
+		TDX_ROOTFS="$(first_existing_file \
+			"${prod_ext4[0]:-}" \
+			"${REPO_ROOT}/_output/tdx-test/alpine-QSq1lGtK.ext4" || true)"
+	fi
+
+	export TDX_FIRMWARE TDX_KERNEL TDX_OS TDX_AGENT TDX_ROOTFS
+	[ -n "$TDX_FIRMWARE" ] || { color_echo "ERROR: TDX_FIRMWARE not found (build from https://github.com/Hsy-Intel/td-shim/tree/lazy-accept and pass TDX_FIRMWARE=/path/to/td-shim.bin)" >&2; return 1; }
+	[ -n "$TDX_KERNEL" ] || { color_echo "ERROR: TDX_KERNEL not found" >&2; return 1; }
+	[ -n "$TDX_OS" ] || { color_echo "ERROR: TDX_OS not found" >&2; return 1; }
+	[ -n "$TDX_AGENT" ] || { color_echo "ERROR: TDX_AGENT not found" >&2; return 1; }
+	[ -n "$TDX_ROOTFS" ] || { color_echo "ERROR: TDX_ROOTFS not found" >&2; return 1; }
+
+	TDX_SANDBOX_BIN="${REPO_ROOT}/CubeShim/target/release/examples/tdx_sandbox"
+	if [ ! -x "$TDX_SANDBOX_BIN" ]; then
+		color_echo "building CubeShim tdx_sandbox (--release --features tdx)..."
+		if ! RUSTFLAGS="-Awarnings" cargo build --manifest-path "${REPO_ROOT}/CubeShim/Cargo.toml" --release --features tdx --example tdx_sandbox; then
+			color_echo "ERROR: failed to build tdx_sandbox" >&2
+			return 1
+		fi
+	fi
+}
+
+run_tdx_direct_bench() {
+	: >"$CUBE_BENCH_LOG"
+	if ! "${TDX_SANDBOX_BIN}" --bench --mode tdx \
+		--cpus "${TDX_CPUS}" --mem-mib "${TDX_MEM_MIB}" \
+		--firmware "${TDX_FIRMWARE}" --kernel "${TDX_KERNEL}" \
+		--os "${TDX_OS}" --agent "${TDX_AGENT}" --rootfs "${TDX_ROOTFS}" \
+		--cmd "true" "$@" >>"$CUBE_BENCH_LOG" 2>&1; then
+		color_echo "WARN: tdx_sandbox bench failed: $*" >&2
+		tail -n 20 "$CUBE_BENCH_LOG" >&2
+		return 1
+	fi
+}
+
 run_cube_bench() {
 	# Funnel cube-bench output into one log; on failure report it with the log
 	# tail. Truncate first so the tail and hint scan always reflect this run: a
 	# section issues several invocations, and a failure that emits nothing (e.g.
 	# the binary never started) would otherwise show the previous run's output.
+	local -a extra=()
+	if [ "${CUBE_BENCH_TDX:-0}" = "1" ]; then
+		extra+=(--tdx)
+	fi
 	: >"$CUBE_BENCH_LOG"
-	if ! "${CUBE_BENCH_BIN}" "$@" >>"$CUBE_BENCH_LOG" 2>&1; then
+	if ! "${CUBE_BENCH_BIN}" "${extra[@]}" "$@" >>"$CUBE_BENCH_LOG" 2>&1; then
 		color_echo "WARN: cube-bench failed: $*" >&2
 		tail -n 20 "$CUBE_BENCH_LOG" >&2
 		hint_known_failures "$CUBE_BENCH_LOG"
@@ -1725,8 +1861,12 @@ print_test_env() {
 	[ -n "$mvm_limit" ] || mvm_limit="n/a"
 	[ -n "$ccn" ] || ccn="n/a"
 
-	nodes="$(get_node_count)"
-	[ -n "$nodes" ] || nodes="unknown"
+	if [ "${CUBE_TDX_DIRECT:-0}" = "1" ]; then
+		nodes="1 (tdx-direct)"
+	else
+		nodes="$(get_node_count)"
+		[ -n "$nodes" ] || nodes="unknown"
+	fi
 
 	os="$(. /etc/os-release 2>/dev/null && echo "${PRETTY_NAME:-unknown}")"
 	[ -n "$os" ] || os="unknown"
@@ -2061,9 +2201,9 @@ main() {
 		shift
 		cmd_run "$@"
 		;;
-	[0-9]* | -y | --yes)
-		# Section ids may be given without the "run" subcommand, and a leading
-		# -y/--yes is a run flag (cmd_run strips it from anywhere in its args)
+	[0-9]* | -y | --yes | --tdx | --tdx-direct)
+		# Section ids may be given without the "run" subcommand, and
+		# -y/--yes/--tdx/--tdx-direct are run flags (cmd_run strips them)
 		cmd_run "$@"
 		;;
 	-h | --help | help)

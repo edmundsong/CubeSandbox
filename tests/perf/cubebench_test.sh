@@ -6,6 +6,16 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=cubebench.sh
 source "${CUBEBENCH_SCRIPT:-${SCRIPT_DIR}/cubebench.sh}"
 
+assert_tdx_default_sections() {
+	local name="$1" expected="$2" direct="$3" actual
+	actual="$(CUBE_BENCH_TDX=1 CUBE_TDX_DIRECT="$direct"; parse_sections)"
+	if [ "$actual" != "$expected" ]; then
+		printf 'FAIL: %s\nexpected: %s\nactual:   %s\n' "$name" "$expected" "$actual" >&2
+		return 1
+	fi
+	printf 'PASS: %s\n' "$name"
+}
+
 assert_cpu_config() {
 	local name="$1" expected="$2" input="$3" actual
 	actual="$(parse_cpu_config <<<"$input")"
@@ -52,6 +62,9 @@ assert_sysfs_cpu_config() {
 	fi
 	printf 'PASS: %s\n' "$name"
 }
+
+assert_tdx_default_sections "TDX API default sections" "3.2 3.3" 0
+assert_tdx_default_sections "TDX direct default section" "3.2" 1
 
 assert_cpu_config "complete topology" \
 	"192 logical CPUs (2 sockets, 48 cores/socket, 2 threads/core); On-line CPU(s) list: 0-191" \
