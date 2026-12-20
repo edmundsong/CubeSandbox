@@ -248,11 +248,18 @@ fn virtio_vsock_thread_rules() -> Vec<(i64, Vec<SeccompRule>)> {
         (libc::SYS_recvmsg, create_vsock_recvmsg_seccomp_rule()),
         (
             libc::SYS_sendto,
-            vec![and![
-                Cond::new(3, ArgLen::Dword, Eq, libc::MSG_NOSIGNAL as u64).unwrap(),
-                Cond::new(4, ArgLen::Qword, Eq, 0).unwrap(),
-                Cond::new(5, ArgLen::Dword, Eq, 0).unwrap()
-            ]],
+            vec![
+                and![
+                    Cond::new(3, ArgLen::Dword, Eq, libc::MSG_NOSIGNAL as u64).unwrap(),
+                    Cond::new(4, ArgLen::Qword, Eq, 0).unwrap(),
+                    Cond::new(5, ArgLen::Dword, Eq, 0).unwrap()
+                ],
+                and![
+                    Cond::new(3, ArgLen::Dword, Eq, libc::MSG_DONTWAIT as u64).unwrap(),
+                    Cond::new(4, ArgLen::Qword, Eq, 0).unwrap(),
+                    Cond::new(5, ArgLen::Dword, Eq, 0).unwrap()
+                ],
+            ],
         ),
         (libc::SYS_socket, vec![]),
     ]
@@ -588,7 +595,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn strict_vsock_filter_allows_peer_credentials_and_reply() {
+    fn strict_vsock_filter_allows_peer_credentials_and_nonblocking_reply() {
         let (socket, _peer) = UnixStream::pair().unwrap();
         let filter = get_seccomp_filter(&SeccompAction::Trap, Thread::VirtioVsock).unwrap();
         let pid = unsafe { libc::fork() };
@@ -610,11 +617,13 @@ mod tests {
                 )
             };
             let sent = unsafe {
-                libc::send(
+                libc::sendto(
                     socket.as_raw_fd(),
                     b"OK\n".as_ptr().cast(),
                     3,
-                    libc::MSG_NOSIGNAL,
+                    libc::MSG_DONTWAIT,
+                    std::ptr::null(),
+                    0,
                 )
             };
             let exit_code = if result == 0 && sent == 3 { 0 } else { 2 };

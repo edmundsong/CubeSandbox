@@ -155,13 +155,55 @@ initrds use both `tdshim_initrd_addr`/`tdshim_initrd_size` and the Linux
 `initrdmem=` fallback for firmware that leaves the ramdisk header empty.
 PAGE.AUG and embedded payloads are not supported.
 
-### CubeSandbox cold boot
+### CubeSandbox cold boot (Overall Solution)
 
-Build CubeShim with `--features tdx` and the guest kernel with
-`make guest-kernel-tdx KERNEL_SRC=/path/to/linux`. Install `td-shim.bin`,
-`vmlinux`, `cube-guest-image-cpu.img` (with the updated `cube-init`) and
-`cube-agent.ext4` in Cubelet's `<base_path>/tdx/`. Set the sandbox annotation
-`cube.vm.tdx` to `"true"`. Snapshots and restarts are not supported.
+The end-to-end CubeSandbox Intel TDX solution consists of four layers:
+
+1. **Firmware**: `td-shim.bin` built from [Hsy-Intel/td-shim (`lazy-accept` branch)](https://github.com/Hsy-Intel/td-shim/tree/lazy-accept) for direct Linux kernel boot with optional `lazy-accept` support.
+2. **Linux Guest Kernel**: `vmlinux` built from `configs/kernel-tdx.x86_64.config` via `make guest-kernel-tdx KERNEL_SRC=/path/to/linux` (output: `_output/kernel/x86_64-tdx/vmlinux`).
+3. **Guest User Space**:
+   - `cube-guest-image-cpu.img` (232 MiB) containing the updated `cube-init` (`guest-init/`, honoring `cube.agent_dev=/dev/vdb` without DAX).
+   - `cube-agent.ext4` (18–20 MiB) containing `cube-agent` (`agent/`, using kernel-mediated SysCtrl vsock readiness notification on TDX).
+   - Container ext4 rootfs (4K block size).
+4. **VMM & Shim**: `cube-hypervisor` + `containerd-shim-cube-rs` (`CubeShim`) built with `--features tdx`.
+
+#### Quick Start Script
+
+Use [scripts/start-tdx-cubesandbox.sh](../../scripts/start-tdx-cubesandbox.sh) from the repository root to boot a TD end-to-end (1 vCPU, 2 GiB example):
+
+```bash
+# Full CubeSandbox container lifecycle in a TD via CubeShim + td-shim
+bash scripts/start-tdx-cubesandbox.sh \
+    --mode shim \
+    --cpus 1 --mem-mib 2048 \
+    --firmware /path/to/td-shim.bin \
+    --kernel _output/kernel/x86_64-tdx/vmlinux \
+    --os /path/to/cube-guest-image-cpu.img \
+    --agent _output/tdx-test/cube-agent.ext4 \
+    --rootfs /path/to/rootfs.ext4
+
+# Direct cube-hypervisor TD boot (OS + agent serial/console)
+bash scripts/start-tdx-cubesandbox.sh --mode hypervisor --cpus 1 --mem-mib 2048
+
+# Stage the 4 TDX artifacts into Cubelet's <base_path>/tdx/ for cluster cold boots (cube.vm.tdx=true)
+bash scripts/start-tdx-cubesandbox.sh --mode install-artifacts
+```
+
+#### Cluster & Benchmark Usage
+
+Install `td-shim.bin`, `vmlinux`, `cube-guest-image-cpu.img` (with the updated `cube-init`) and `cube-agent.ext4` in Cubelet's `<base_path>/tdx/`. Set the sandbox annotation `cube.vm.tdx` to `"true"` (or `metadata["cube.vm.tdx"]="true"` via CubeAPI). Snapshots, rollback, clone, pause/resume, and restarts are not supported.
+
+To benchmark TDX cold-start latency using `tests/perf/cubebench.sh`:
+
+```bash
+# Direct CubeShim + td-shim cold-boot concurrency benchmark (1 vCPU, 2 GiB)
+TDX_CPUS=1 TDX_MEM_MIB=2048 TDX_DIRECT_TIERS="1:5 5:10" \
+  TDX_FIRMWARE=/path/to/td-shim.bin TDX_OS=/path/to/cube-guest-image-cpu.img \
+  bash tests/perf/cubebench.sh run --tdx-direct 3.2
+
+# Against CubeAPI (cold-boot sections only; 4.x snapshot sections are disabled)
+bash tests/perf/cubebench.sh run -y --tdx 3.2
+```
 
 To verify CubeShim on a TDX host, use an ext4 rootfs containing `/bin/busybox`:
 
