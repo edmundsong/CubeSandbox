@@ -212,6 +212,26 @@ func TestBuildCreateRequestBodyWithTimeout(t *testing.T) {
 	}
 }
 
+func TestBuildCreateRequestBodyWithTDX(t *testing.T) {
+	raw, err := buildCreateRequestBodyWithOptions("tpl-tdx", `[{"hostPath":"/tmp/a","mountPath":"/mnt/a"}]`, networkPolicyNone, nil, true)
+	if err != nil {
+		t.Fatalf("buildCreateRequestBodyWithOptions: %v", err)
+	}
+	var body struct {
+		TemplateID string            `json:"templateID"`
+		Metadata   map[string]string `json:"metadata"`
+	}
+	if err := json.Unmarshal(raw, &body); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if body.Metadata["cube.vm.tdx"] != "true" {
+		t.Fatalf("metadata[cube.vm.tdx] = %q, want true", body.Metadata["cube.vm.tdx"])
+	}
+	if body.Metadata["host-mount"] == "" {
+		t.Fatal("host-mount missing when tdx is also set")
+	}
+}
+
 func scheduledExportFixture() (*Config, []IterResult) {
 	cfg := &Config{
 		Template:       "tpl-a",

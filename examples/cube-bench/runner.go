@@ -115,7 +115,7 @@ func benchOneScheduled(client *http.Client, cfg *Config, sr ScheduledRequest) It
 		t := int64(sr.Lifetime.Seconds()) + 60
 		timeoutS = &t
 	}
-	body, err := buildCreateRequestBodyWithTimeout(sr.TemplateID, cfg.hostMountValue, cfg.NetworkPolicy, timeoutS)
+	body, err := buildCreateRequestBodyWithOptions(sr.TemplateID, cfg.hostMountValue, cfg.NetworkPolicy, timeoutS, cfg.TDX)
 	if err != nil {
 		return IterResult{Seq: sr.Seq, Err: fmt.Sprintf("create request body build: %v", err)}
 	}

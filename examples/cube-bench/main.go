@@ -36,6 +36,7 @@ type Config struct {
 	APIURL         string
 	APIKey         string
 	ThemeName      string
+	TDX            bool
 	HostMount      string // raw JSON array for config display and report export
 	NetworkPolicy  string // none | rules
 	networkFP      networkConfigFingerprint
@@ -99,9 +100,19 @@ func buildCreateRequestBody(template string, hostMount string, networkPolicy str
 }
 
 func buildCreateRequestBodyWithTimeout(template string, hostMount string, networkPolicy string, timeoutS *int64) ([]byte, error) {
+	return buildCreateRequestBodyWithOptions(template, hostMount, networkPolicy, timeoutS, false)
+}
+
+func buildCreateRequestBodyWithOptions(template string, hostMount string, networkPolicy string, timeoutS *int64, tdx bool) ([]byte, error) {
 	reqBody := createRequest{TemplateID: template, Timeout: timeoutS}
-	if hostMount != "" {
-		reqBody.Metadata = map[string]string{"host-mount": hostMount}
+	if hostMount != "" || tdx {
+		reqBody.Metadata = map[string]string{}
+		if hostMount != "" {
+			reqBody.Metadata["host-mount"] = hostMount
+		}
+		if tdx {
+			reqBody.Metadata["cube.vm.tdx"] = "true"
+		}
 	}
 	switch networkPolicy {
 	case "", networkPolicyNone:
@@ -138,6 +149,7 @@ func parseConfig() *Config {
 	flag.StringVar(&cfg.APIURL, "api-url", "", "CubeAPI base URL (overrides E2B_API_URL)")
 	flag.StringVar(&cfg.APIKey, "api-key", "", "API key (overrides E2B_API_KEY)")
 	flag.StringVar(&cfg.ThemeName, "theme", "auto", "Color theme: dark | light | auto")
+	flag.BoolVar(&cfg.TDX, "tdx", false, "Request Intel TDX cold boot (metadata cube.vm.tdx=true)")
 	flag.BoolVar(&cfg.DryRun, "dry-run", false, "Simulate API calls with random latencies")
 
 	// Scheduled workload generator flags (empty/zero = legacy behavior)
@@ -270,7 +282,7 @@ func parseConfig() *Config {
 	if bodyTemplate == "" && len(cfg.Templates) > 0 {
 		bodyTemplate = cfg.Templates[0].TemplateID
 	}
-	requestBody, err := buildCreateRequestBody(bodyTemplate, cfg.hostMountValue, cfg.NetworkPolicy)
+	requestBody, err := buildCreateRequestBodyWithOptions(bodyTemplate, cfg.hostMountValue, cfg.NetworkPolicy, nil, cfg.TDX)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "ERROR: create request body build failed: %v\n", err)
 		os.Exit(1)
@@ -296,6 +308,7 @@ func renderConfig(cfg *Config) {
 		{"Total Requests", fmt.Sprintf("%d", cfg.Total)},
 		{"Warmup Rounds", fmt.Sprintf("%d", cfg.Warmup)},
 		{"Mode", cfg.Mode},
+		{"TDX", fmt.Sprintf("%t", cfg.TDX)},
 		{"Network Policy", cfg.networkFP.summary()},
 	}
 	if cfg.Scheduled {

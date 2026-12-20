@@ -59,6 +59,7 @@ All env vars can be overridden by the corresponding flag.
 | `--api-url` | *(env)* | CubeAPI base URL |
 | `--api-key` | *(env)* | API key |
 | `--theme` | `auto` | Color theme: `dark`, `light`, or `auto` |
+| `--tdx` | `false` | Request Intel TDX cold boot (`metadata["cube.vm.tdx"]="true"`) |
 | `--dry-run` | `false` | Simulate API calls (no server needed) |
 | `--dry-latency` | `80,30` | Dry-run latency: `mean,stddev` in ms |
 | `--dry-error-rate` | `0.02` | Simulated error rate (0.0–1.0) |

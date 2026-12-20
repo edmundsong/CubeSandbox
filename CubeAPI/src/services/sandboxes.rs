@@ -42,6 +42,7 @@ const RET_CODE_TASK_RESUME_FAILED: i32 = 130589;
 /// unassigned; 130500 is GrpcError in the shared enum).
 const RET_CODE_UNKNOWN_DERIVE: i32 = 130502;
 const HOSTDIR_MOUNT_KEY: &str = "host-mount";
+const VM_TDX_KEY: &str = "cube.vm.tdx";
 const ENV_VAR_NAME_MAX_LEN: usize = 256;
 const ENV_VAR_VALUE_MAX_LEN: usize = 4096;
 const MASK_REQUEST_HOST_MAX_LEN: usize = 512;
@@ -462,6 +463,9 @@ impl SandboxService {
         let labels = metadata.map(|mut meta| {
             if let Some(value) = meta.remove(HOSTDIR_MOUNT_KEY) {
                 annotations.insert(HOSTDIR_MOUNT_KEY.to_string(), value);
+            }
+            if let Some(value) = meta.remove(VM_TDX_KEY) {
+                annotations.insert(VM_TDX_KEY.to_string(), value);
             }
             meta
         });
