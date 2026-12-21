@@ -27,13 +27,24 @@ HOLD=0
 BUILD=0
 TIMEOUT_S="${TDX_TIMEOUT:-60}"
 CUBE_BASE_PATH="${CUBE_BASE_PATH:-/usr/local/services/cubetoolbox}"
+KERNEL_SOURCE_TAG="${TDX_KERNEL_SOURCE_TAG:-6.6.119-49.6}"
+ASSET_DIR="${TDX_TEST_ASSET_DIR:-${REPO_ROOT}/_output/tdx-test}"
 
 FIRMWARE="${TDX_FIRMWARE:-}"
 KERNEL="${TDX_KERNEL:-}"
 OS_IMAGE="${TDX_OS:-}"
 AGENT_IMAGE="${TDX_AGENT:-}"
 ROOTFS="${TDX_ROOTFS:-}"
+BASE_OS="${TDX_BASE_OS:-${CUBE_BASE_PATH}/cube-image/cube-guest-image-cpu.img}"
+BASE_OS_OVERRIDE=0
+[[ -z "${TDX_BASE_OS:-}" ]] || BASE_OS_OVERRIDE=1
 LOG_DIR="${TDX_LOG_DIR:-}"
+
+case "$ASSET_DIR" in
+/*) ;;
+*) ASSET_DIR="${REPO_ROOT}/${ASSET_DIR}" ;;
+esac
+AUTO_ASSET_DIR="${ASSET_DIR}/launcher-prepared"
 
 usage() {
 	cat <<'EOF'
@@ -48,10 +59,11 @@ Options:
   --cpus <N>              Guest vCPU count (default: 2)
   --mem-mib <MiB>         Guest memory in MiB (default: 1024)
   --firmware <PATH>       td-shim binary (e.g. td-shim.bin / final-linux.bin)
-  --kernel <PATH>         TDX guest vmlinux (default: _output/kernel/x86_64-tdx/vmlinux)
+	--kernel <PATH>         TDX guest vmlinux (default: prepared OpenCloudOS kernel)
   --os <PATH>             TDX-capable cube-guest-image-cpu.img (232 MiB)
   --agent <PATH>          TDX-capable cube-agent.ext4 (18-20 MiB)
-  --rootfs <PATH>         Container ext4 rootfs (4K block size, required in shim mode)
+	--base-os <PATH>        Existing base guest image override (otherwise built locally)
+	--rootfs <PATH>         Existing container rootfs override (otherwise built locally)
   --cmd <SHELL_CMD>       Command to run inside the TD container (shim mode)
   --hold                  Keep the TD alive until Ctrl+C (shim mode)
   --timeout <SEC>         Timeout in seconds (default: 60)
@@ -62,7 +74,15 @@ Options:
 
 Environment overrides:
   TDX_FIRMWARE, TDX_KERNEL, TDX_OS, TDX_AGENT, TDX_ROOTFS,
-  TDX_CPUS, TDX_MEM_MIB, TDX_CMD, TDX_TIMEOUT, CUBE_BASE_PATH
+	TDX_BASE_OS, TDX_TEST_ASSET_DIR, TDX_ROOTFS_IMAGE, TDX_CPUS, TDX_MEM_MIB,
+	TDX_CMD, TDX_TIMEOUT, CUBE_BASE_PATH
+
+When the prepared asset set is incomplete and no artifact path was explicitly
+overridden, the launcher prepares a fresh set automatically. Missing base guest
+images are downloaded from the pinned guest-image release, with a local
+deploy/guest-image/Dockerfile build as fallback. A minimal 4K ext4 test rootfs
+is built from TDX_ROOTFS_IMAGE (default: busybox:1.36.1). Docker and network
+access are required unless the generated assets are cached.
 EOF
 }
 
@@ -84,7 +104,7 @@ first_existing() {
 
 while (($#)); do
 	case "$1" in
-	--mode | --cpus | --mem-mib | --firmware | --kernel | --os | --agent | --rootfs | --cmd | --timeout | --log-dir | --base-path)
+	--mode | --cpus | --mem-mib | --firmware | --kernel | --os | --agent | --base-os | --rootfs | --cmd | --timeout | --log-dir | --base-path)
 		(($# >= 2)) || die "$1 requires a value"
 		case "$1" in
 		--mode) MODE="$2" ;;
@@ -94,6 +114,7 @@ while (($#)); do
 		--kernel) KERNEL="$2" ;;
 		--os) OS_IMAGE="$2" ;;
 		--agent) AGENT_IMAGE="$2" ;;
+		--base-os) BASE_OS="$2"; BASE_OS_OVERRIDE=1 ;;
 		--rootfs) ROOTFS="$2" ;;
 		--cmd) CMD="$2" ;;
 		--timeout) TIMEOUT_S="$2" ;;
@@ -120,38 +141,76 @@ while (($#)); do
 	esac
 done
 
+export CUBE_BASE_PATH
+
 case "$MODE" in
 shim | hypervisor | install-artifacts) ;;
 *) die "invalid --mode '$MODE' (expected shim, hypervisor, or install-artifacts)" ;;
 esac
 
+EXPLICIT_ASSETS=0
+for asset in "$FIRMWARE" "$KERNEL" "$OS_IMAGE" "$AGENT_IMAGE"; do
+	if [[ -n "$asset" ]]; then
+		EXPLICIT_ASSETS=1
+		break
+	fi
+done
+
 if [[ -z "$FIRMWARE" ]]; then
 	FIRMWARE="$(first_existing \
+		"${AUTO_ASSET_DIR}/td-shim.bin" \
 		"${CUBE_BASE_PATH}/tdx/td-shim.bin" \
 		"${REPO_ROOT}/_output/tdx/td-shim.bin" \
-		"${REPO_ROOT}/_output/tdx-test/td-shim.bin" || true)"
+		"${ASSET_DIR}/td-shim.bin" || true)"
 fi
 if [[ -z "$KERNEL" ]]; then
 	KERNEL="$(first_existing \
-		"${CUBE_BASE_PATH}/tdx/vmlinux" \
-		"${REPO_ROOT}/_output/kernel/x86_64-tdx/vmlinux" || true)"
+		"${AUTO_ASSET_DIR}/kernel-build/vmlinux" \
+		"${ASSET_DIR}/kernel-build/vmlinux" \
+		"${REPO_ROOT}/_output/tdx-test/opencloudos-${KERNEL_SOURCE_TAG}-coldboot/kernel-build/vmlinux" \
+		"${REPO_ROOT}/_output/tdx-test/opencloudos-${KERNEL_SOURCE_TAG}-coldboot/vmlinux-opencloudos-${KERNEL_SOURCE_TAG}" || true)"
 fi
 if [[ -z "$OS_IMAGE" ]]; then
 	OS_IMAGE="$(first_existing \
+		"${AUTO_ASSET_DIR}/cube-guest-image-cpu.img" \
 		"${CUBE_BASE_PATH}/tdx/cube-guest-image-cpu.img" \
 		"${REPO_ROOT}/_output/tdx/cube-guest-image-cpu.img" \
-		"${REPO_ROOT}/_output/tdx-test/cube-guest-image-cpu.img" || true)"
+		"${ASSET_DIR}/cube-guest-image-cpu.img" || true)"
 fi
 if [[ -z "$AGENT_IMAGE" ]]; then
 	AGENT_IMAGE="$(first_existing \
+		"${AUTO_ASSET_DIR}/cube-agent.ext4" \
 		"${CUBE_BASE_PATH}/tdx/cube-agent.ext4" \
 		"${REPO_ROOT}/_output/tdx/cube-agent.ext4" \
-		"${REPO_ROOT}/_output/tdx-test/cube-agent.ext4" \
+		"${ASSET_DIR}/cube-agent.ext4" \
 		"${REPO_ROOT}/_output/cube-agent/cube-agent.ext4" || true)"
 fi
 
+if [[ "$MODE" != "install-artifacts" && "$EXPLICIT_ASSETS" -eq 0 ]] && {
+	[[ -z "$FIRMWARE" || -z "$KERNEL" || -z "$OS_IMAGE" || -z "$AGENT_IMAGE" ]]
+}; then
+	[[ -c /dev/kvm && -r /dev/kvm && -w /dev/kvm ]] || die "/dev/kvm is not accessible"
+	prepare_args=(--output-dir "$AUTO_ASSET_DIR" --force)
+	if ((BASE_OS_OVERRIDE)); then
+		prepare_args+=(--base-os "$BASE_OS")
+	fi
+	if [[ -n "$ROOTFS" ]]; then
+		prepare_args+=(--rootfs "$ROOTFS")
+	fi
+	printf 'Prepared TDX asset set is incomplete; preparing a fresh set now...\n'
+	"${REPO_ROOT}/scripts/prepare-tdx-test-assets.sh" "${prepare_args[@]}"
+	asset_manifest="${AUTO_ASSET_DIR}/tdx-test-assets.env"
+	[[ -s "$asset_manifest" ]] || die "asset preparation did not produce $asset_manifest"
+	source "$asset_manifest"
+	FIRMWARE="$TDX_FIRMWARE"
+	KERNEL="$TDX_KERNEL"
+	OS_IMAGE="$TDX_OS"
+	AGENT_IMAGE="$TDX_AGENT"
+	ROOTFS="$TDX_ROOTFS"
+fi
+
 [[ -n "$FIRMWARE" && -f "$FIRMWARE" ]] || die "td-shim firmware not found; pass --firmware PATH (build from https://github.com/Hsy-Intel/td-shim/tree/lazy-accept)"
-[[ -n "$KERNEL" && -f "$KERNEL" ]] || die "TDX guest vmlinux not found; pass --kernel PATH or build with: make guest-kernel-tdx KERNEL_SRC=/path/to/linux"
+[[ -n "$KERNEL" && -f "$KERNEL" ]] || die "prepared upstream OpenCloudOS guest kernel not found; run scripts/prepare-tdx-test-assets.sh or pass --kernel PATH"
 [[ -n "$OS_IMAGE" && -f "$OS_IMAGE" ]] || die "TDX guest image not found in TDX artifact paths; generic ${CUBE_BASE_PATH}/cube-image/cube-guest-image-cpu.img is not used because it may lack the TDX cube-init patch. Pass --os PATH"
 [[ -n "$AGENT_IMAGE" && -f "$AGENT_IMAGE" ]] || die "TDX cube-agent image not found in TDX artifact paths; generic ${CUBE_BASE_PATH}/cube-agent/cube-agent.ext4 is not used. Pass --agent PATH or build a TDX-compatible agent with: make agent-ext4"
 
@@ -183,6 +242,7 @@ if [[ "$MODE" == "shim" ]]; then
 		shopt -u nullglob
 		ROOTFS="$(first_existing \
 			"${prod_ext4[0]:-}" \
+			"${AUTO_ASSET_DIR}/tdx-test-rootfs.ext4" \
 			"${REPO_ROOT}/_output/tdx-test/alpine-QSq1lGtK.ext4" || true)"
 	fi
 	[[ -n "$ROOTFS" && -f "$ROOTFS" ]] || die "container ext4 rootfs not found; pass --rootfs PATH"
@@ -251,7 +311,7 @@ exec timeout "${TIMEOUT_S}s" "$HYP_BIN" \
 	--cpus "boot=${CPUS}" \
 	--memory "size=${MEM_MIB}M" \
 	--disk "path=${OS_IMAGE},readonly=on,id=disk-cube-os-image" \
-	--disk "path=${AGENT_IMAGE},readonly=on,id=disk-cube-agent" \
+	     "path=${AGENT_IMAGE},readonly=on,id=disk-cube-agent" \
 	--vsock "cid=3,socket=${VSOCK_SOCK}" \
 	--serial "file=${SERIAL_LOG}" \
 	--console tty

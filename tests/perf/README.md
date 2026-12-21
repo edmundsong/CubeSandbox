@@ -53,7 +53,7 @@ TDX_DIRECT_TIERS="1:5 5:10" \
   bash tests/perf/cubebench.sh run --tdx-direct 3.2
 ```
 
-> **TDX 说明：** Intel TDX 仅支持全新冷启动（`cube.vm.tdx=true`），不支持内存快照、回滚、克隆和暂停/恢复。启用 `--tdx` 或 `--tdx-direct` 后，默认仅运行冷启动相关章节，若显式指定 `4.x` 章节脚本会直接报错退出。`--tdx-direct` 会自动探测本机 `td-shim.bin`、`vmlinux`（`_output/kernel/x86_64-tdx/vmlinux`）、TDX 改造版 `cube-guest-image-cpu.img` 与 `cube-agent.ext4` 及容器 rootfs（均可通过 `TDX_FIRMWARE`、`TDX_KERNEL`、`TDX_OS`、`TDX_AGENT`、`TDX_ROOTFS` 覆盖）。
+> **TDX 说明：** Intel TDX 仅支持全新冷启动（`cube.vm.tdx=true`），不支持内存快照、回滚、克隆和暂停/恢复。启用 `--tdx` 或 `--tdx-direct` 后，默认仅运行冷启动相关章节，若显式指定 `4.x` 章节脚本会直接报错退出。`--tdx-direct` 会自动探测本机 TDX 资产；缺失时从项目 guest-image Dockerfile 和 `busybox:1.36.1` 自动构建基础 guest image 与 4K ext4 测试 rootfs。可通过 `TDX_FIRMWARE`、`TDX_KERNEL`、`TDX_OS`、`TDX_AGENT`、`TDX_ROOTFS`、`TDX_BASE_OS` 和 `TDX_ROOTFS_IMAGE` 覆盖。
 
 多节点集群示例：
 

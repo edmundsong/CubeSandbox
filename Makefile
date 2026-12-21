@@ -43,6 +43,7 @@ TARGET_ARCH ?= $(shell uname -m | sed 's/^arm64$$/aarch64/')
 KERNEL_TARGET_ARCH ?= $(TARGET_ARCH)
 KERNEL_CONFIG ?= $(ROOT_DIR)/configs/kernel-oc9.$(KERNEL_TARGET_ARCH).config
 KERNEL_OUTPUT_DIR ?= $(ROOT_DIR)/_output/kernel/$(KERNEL_TARGET_ARCH)$(KERNEL_SUFFIX)
+KERNEL_OUTPUT_CONTAINER_DIR := /workspace/$(patsubst $(ROOT_DIR)/%,%,$(abspath $(KERNEL_OUTPUT_DIR)))
 KERNEL_IMAGE_TARGET ?= vmlinux
 KERNEL_BUILD_JOBS ?=
 KERNEL_CROSS_COMPILE ?=
@@ -653,10 +654,14 @@ guest-kernel-tdx:
 	$(MAKE) guest-kernel KERNEL_TARGET_ARCH=x86_64 KERNEL_SUFFIX=-tdx KERNEL_FRAGMENT=/workspace/configs/kernel-tdx.x86_64.config
 
 guest-kernel: kernel-precheck builder-image
+	@case "$(abspath $(KERNEL_OUTPUT_DIR))" in \
+		"$(ROOT_DIR)"|"$(ROOT_DIR)"/*) ;; \
+		*) echo "ERROR: KERNEL_OUTPUT_DIR must be under $(ROOT_DIR) (got $(KERNEL_OUTPUT_DIR))"; exit 1 ;; \
+	esac
 	@mkdir -p "$(KERNEL_OUTPUT_DIR)"
 	$(MAKE) builder-run \
 		BUILDER_RUN_EXTRA_MOUNTS='-v $(abspath $(KERNEL_SRC)):/kernel-src' \
-		BUILDER_CMD='KERNEL_SRC_DIR=/kernel-src KERNEL_TARGET_ARCH=$(KERNEL_TARGET_ARCH) KERNEL_CONFIG=/workspace/configs/kernel-oc9.$(KERNEL_TARGET_ARCH).config KERNEL_FRAGMENT=$(KERNEL_FRAGMENT) KERNEL_OUTPUT_DIR=/workspace/_output/kernel/$(KERNEL_TARGET_ARCH)$(KERNEL_SUFFIX) KERNEL_CROSS_COMPILE=$(strip $(KERNEL_CROSS_COMPILE)) KERNEL_BUILD_JOBS=$(strip $(KERNEL_BUILD_JOBS)) bash /workspace/scripts/build-kernel.sh'
+		BUILDER_CMD='KERNEL_SRC_DIR=/kernel-src KERNEL_TARGET_ARCH=$(KERNEL_TARGET_ARCH) KERNEL_CONFIG=/workspace/configs/kernel-oc9.$(KERNEL_TARGET_ARCH).config KERNEL_FRAGMENT=$(KERNEL_FRAGMENT) KERNEL_OUTPUT_DIR=$(KERNEL_OUTPUT_CONTAINER_DIR) KERNEL_CROSS_COMPILE=$(strip $(KERNEL_CROSS_COMPILE)) KERNEL_BUILD_JOBS=$(strip $(KERNEL_BUILD_JOBS)) bash /workspace/scripts/build-kernel.sh'
 
 .PHONY: kernel-precheck
 kernel-precheck:

@@ -129,10 +129,14 @@
 #   CUBE_BENCH_TDX        set to 1 to enable --tdx mode (cold-boot sections 3.2/3.3 only)
 #   CUBE_TDX_DIRECT       set to 1 to enable --tdx-direct mode (CubeShim + td-shim direct bench)
 #   TDX_FIRMWARE          td-shim binary for --tdx-direct (auto-detected if unset)
-#   TDX_KERNEL            TDX guest vmlinux for --tdx-direct (default: _output/kernel/x86_64-tdx/vmlinux)
+#   TDX_KERNEL            TDX guest vmlinux for --tdx-direct (auto-detected if unset)
 #   TDX_OS                TDX-capable cube-guest-image-cpu.img for --tdx-direct
 #   TDX_AGENT             TDX-capable cube-agent.ext4 for --tdx-direct
 #   TDX_ROOTFS            container ext4 rootfs for --tdx-direct
+#   TDX_BASE_OS           base CPU guest image used to prepare missing TDX assets
+#   TDX_TEST_ASSET_DIR    generated TDX asset directory, default _output/tdx-test
+#   TDX_ROOTFS_IMAGE      OCI image for an auto-generated test rootfs, default busybox:1.36.1
+#   TDX_ROOTFS_IMAGE      OCI image for an auto-generated test rootfs, default busybox:1.36.1
 #   TDX_CPUS              guest vCPU count for --tdx-direct, default 2
 #   TDX_MEM_MIB           guest memory in MiB for --tdx-direct, default 1024
 #   TDX_DIRECT_TIERS      space-separated "<concurrency>:<total>" tiers for --tdx-direct 3.2,
@@ -1236,32 +1240,45 @@ first_existing_file() {
 
 resolve_tdx_direct_assets() {
 	local base_path="${CUBE_BASE_PATH:-/usr/local/services/cubetoolbox}"
+	local asset_dir="$(abs_path "${TDX_TEST_ASSET_DIR:-_output/tdx-test}" "$REPO_ROOT")"
+	local auto_asset_dir="${asset_dir}/launcher-prepared"
+	local explicit_assets=0 asset
 	export TDX_CPUS="${TDX_CPUS:-2}"
 	export TDX_MEM_MIB="${TDX_MEM_MIB:-1024}"
+	for asset in "${TDX_FIRMWARE:-}" "${TDX_KERNEL:-}" "${TDX_OS:-}" "${TDX_AGENT:-}"; do
+		if [ -n "$asset" ]; then
+			explicit_assets=1
+			break
+		fi
+	done
 
 	if [ -z "${TDX_FIRMWARE:-}" ]; then
 		TDX_FIRMWARE="$(first_existing_file \
+			"${auto_asset_dir}/td-shim.bin" \
 			"${base_path}/tdx/td-shim.bin" \
 			"${REPO_ROOT}/_output/tdx/td-shim.bin" \
-			"${REPO_ROOT}/_output/tdx-test/td-shim.bin" || true)"
+			"${asset_dir}/td-shim.bin" || true)"
 	fi
 	if [ -z "${TDX_KERNEL:-}" ]; then
 		TDX_KERNEL="$(first_existing_file \
+			"${auto_asset_dir}/kernel-build/vmlinux" \
+			"${asset_dir}/kernel-build/vmlinux" \
 			"${base_path}/tdx/vmlinux" \
 			"${REPO_ROOT}/_output/kernel/x86_64-tdx/vmlinux" || true)"
 	fi
 	if [ -z "${TDX_OS:-}" ]; then
 		TDX_OS="$(first_existing_file \
+			"${auto_asset_dir}/cube-guest-image-cpu.img" \
 			"${base_path}/tdx/cube-guest-image-cpu.img" \
 			"${REPO_ROOT}/_output/tdx/cube-guest-image-cpu.img" \
-			"${REPO_ROOT}/_output/tdx-test/cube-guest-image-cpu.img" \
-			"${base_path}/cube-image/cube-guest-image-cpu.img" || true)"
+			"${asset_dir}/cube-guest-image-cpu.img" || true)"
 	fi
 	if [ -z "${TDX_AGENT:-}" ]; then
 		TDX_AGENT="$(first_existing_file \
+			"${auto_asset_dir}/cube-agent.ext4" \
 			"${base_path}/tdx/cube-agent.ext4" \
 			"${REPO_ROOT}/_output/tdx/cube-agent.ext4" \
-			"${REPO_ROOT}/_output/tdx-test/cube-agent.ext4" \
+			"${asset_dir}/cube-agent.ext4" \
 			"${REPO_ROOT}/_output/cube-agent/cube-agent.ext4" \
 			"${base_path}/cube-agent/cube-agent.ext4" || true)"
 	fi
@@ -1271,7 +1288,29 @@ resolve_tdx_direct_assets() {
 		shopt -u nullglob
 		TDX_ROOTFS="$(first_existing_file \
 			"${prod_ext4[0]:-}" \
-			"${REPO_ROOT}/_output/tdx-test/alpine-QSq1lGtK.ext4" || true)"
+			"${auto_asset_dir}/tdx-test-rootfs.ext4" \
+			"${auto_asset_dir}/alpine-QSq1lGtK.ext4" || true)"
+	fi
+
+	if [ "$explicit_assets" -eq 0 ] && {
+		[ -z "${TDX_FIRMWARE:-}" ] || [ -z "${TDX_KERNEL:-}" ] ||
+		[ -z "${TDX_OS:-}" ] || [ -z "${TDX_AGENT:-}" ]
+	}; then
+		local -a prepare_args=(--output-dir "$auto_asset_dir" --force)
+		if [ -n "${TDX_BASE_OS:-}" ]; then
+			prepare_args+=(--base-os "$TDX_BASE_OS")
+		fi
+		if [ -n "${TDX_ROOTFS:-}" ]; then
+			prepare_args+=(--rootfs "$TDX_ROOTFS")
+		fi
+		color_echo "TDX assets are incomplete; preparing them before the benchmark..."
+		if ! bash "${REPO_ROOT}/scripts/prepare-tdx-test-assets.sh" "${prepare_args[@]}"; then
+			color_echo "ERROR: failed to prepare TDX benchmark assets" >&2
+			return 1
+		fi
+		local asset_manifest="${auto_asset_dir}/tdx-test-assets.env"
+		[ -s "$asset_manifest" ] || { color_echo "ERROR: asset preparation did not produce $asset_manifest" >&2; return 1; }
+		source "$asset_manifest"
 	fi
 
 	export TDX_FIRMWARE TDX_KERNEL TDX_OS TDX_AGENT TDX_ROOTFS

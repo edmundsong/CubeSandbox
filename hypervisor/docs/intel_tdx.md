@@ -171,16 +171,53 @@ The end-to-end CubeSandbox Intel TDX solution consists of four layers:
 
 Use [scripts/start-tdx-cubesandbox.sh](../../scripts/start-tdx-cubesandbox.sh) from the repository root to boot a TD end-to-end (1 vCPU, 2 GiB example):
 
+#### Prepare Test Assets
+
+The helper uses the deployed CPU guest image and production container rootfs
+when present. Otherwise, it downloads the pinned guest-image release (falling
+back to `deploy/guest-image/Dockerfile`) and creates a minimal 4K ext4 test
+rootfs from `busybox:1.36.1`. It then builds (or reuses an existing) `td-shim.bin` from the
+upstream `lazy-accept` branch, updates the guest init (`/usr/sbin/init` in
+deployed images or `/sbin/init` in locally built images), and freshly builds
+`cube-agent` from the current checkout. It verifies the TDX kernel-mediated
+vsock notification path is present in the packaged agent.
+
+Automatic source-image generation requires Docker and network access. The
+helper also requires `git`, `rustup`, NASM, Clang, and LLVM ar; Rust 1.99.1 is
+installed through rustup if needed. It refuses to overwrite generated files
+unless `--force` is given.
+
+```bash
+bash scripts/prepare-tdx-test-assets.sh
+source _output/tdx-test/tdx-test-assets.env
+```
+
+By default, the helper shallow-clones the pinned OpenCloudOS `6.6.119-49.6` tag
+and builds with the repository's TDX config into
+`_output/tdx-test/kernel-build/`; it does not reuse or overwrite the default
+guest kernel. This requires network access to CNB and the Docker builder. To
+use an existing guest kernel, pass `--kernel` or set `TDX_KERNEL`. To use a
+different local Linux source tree, pass:
+
+```bash
+bash scripts/prepare-tdx-test-assets.sh \
+    --kernel-src /path/to/linux
+```
+
+The generated `TDX_FIRMWARE`, `TDX_OS`, `TDX_AGENT`, and test `TDX_ROOTFS` point
+into `_output/tdx-test`; `TDX_KERNEL` points to the built or reused kernel.
+Pass `--base-os` / `--rootfs` or set `TDX_BASE_OS` / `TDX_ROOTFS` to reuse
+existing images, and set `TDX_ROOTFS_IMAGE` to choose another OCI image for the
+minimal test rootfs. Set `TDX_KERNEL_SOURCE_TAG` to override the default kernel
+source tag.
+
 ```bash
 # Full CubeSandbox container lifecycle in a TD via CubeShim + td-shim
+# Missing source assets are built automatically; these options are only needed
+# to reuse existing base images.
 bash scripts/start-tdx-cubesandbox.sh \
     --mode shim \
-    --cpus 1 --mem-mib 2048 \
-    --firmware /path/to/td-shim.bin \
-    --kernel _output/kernel/x86_64-tdx/vmlinux \
-    --os /path/to/cube-guest-image-cpu.img \
-    --agent _output/tdx-test/cube-agent.ext4 \
-    --rootfs /path/to/rootfs.ext4
+    --cpus 1 --mem-mib 2048
 
 # Direct cube-hypervisor TD boot (OS + agent serial/console)
 bash scripts/start-tdx-cubesandbox.sh --mode hypervisor --cpus 1 --mem-mib 2048
@@ -197,8 +234,9 @@ To benchmark TDX cold-start latency using `tests/perf/cubebench.sh`:
 
 ```bash
 # Direct CubeShim + td-shim cold-boot concurrency benchmark (1 vCPU, 2 GiB)
+# Missing TDX assets are generated automatically. Set TDX_BASE_OS or TDX_ROOTFS
+# to reuse existing source images, or TDX_ROOTFS_IMAGE to select the test OCI image.
 TDX_CPUS=1 TDX_MEM_MIB=2048 TDX_DIRECT_TIERS="1:5 5:10" \
-  TDX_FIRMWARE=/path/to/td-shim.bin TDX_OS=/path/to/cube-guest-image-cpu.img \
   bash tests/perf/cubebench.sh run --tdx-direct 3.2
 
 # Against CubeAPI (cold-boot sections only; 4.x snapshot sections are disabled)
