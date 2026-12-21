@@ -28,6 +28,31 @@ pub fn default_coredump_limit() -> u64 {
 
 pub const DEFAULT_LOGGER_BUFFER_SIZE: usize = 100;
 
+pub(crate) fn ensure_log_dirs(
+    log_file: &str,
+    log_json_file: Option<&str>,
+    log_stderr: bool,
+) -> std::io::Result<()> {
+    let mut log_files = Vec::new();
+    if !log_stderr {
+        log_files.push(log_file);
+    }
+    if let Some(log_json_file) = log_json_file {
+        log_files.push(log_json_file);
+    }
+
+    for log_file in log_files {
+        if let Some(parent) = std::path::Path::new(log_file)
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+
+    Ok(())
+}
+
 lazy_static! {
     static ref LOG_GUARD: ArcSwap<Option<slog_scope::GlobalLoggerGuard>> =
         ArcSwap::from(Arc::new(None));
@@ -258,5 +283,34 @@ impl log::Log for Logger {
 
     fn flush(&self) {
         self.log_flush();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ensure_log_dirs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn creates_parent_directories_for_log_files() {
+        let suffix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock before unix epoch")
+            .as_nanos();
+        let temp_root =
+            std::env::temp_dir().join(format!("cube-vmm-log-dir-{}-{suffix}", std::process::id()));
+        let log_file = temp_root.join("CubeVmm/vmm.log");
+        let json_file = temp_root.join("json/CubeVmm/vmm.json");
+
+        ensure_log_dirs(
+            log_file.to_str().expect("log path is not valid UTF-8"),
+            Some(json_file.to_str().expect("JSON path is not valid UTF-8")),
+            false,
+        )
+        .unwrap();
+
+        assert!(log_file.parent().unwrap().is_dir());
+        assert!(json_file.parent().unwrap().is_dir());
+        std::fs::remove_dir_all(temp_root).unwrap();
     }
 }

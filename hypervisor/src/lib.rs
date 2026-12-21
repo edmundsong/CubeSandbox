@@ -53,6 +53,8 @@ pub enum Error {
     EventMonitorIo(#[source] std::io::Error),
     #[error("Error doing log json I/O: {0}")]
     LogJsonIo(#[source] std::io::Error),
+    #[error("Error creating log directories: {0}")]
+    LogDirectoryCreation(#[source] std::io::Error),
     #[error("Error init vmm service: {0}")]
     InitVmmService(#[source] VmmServiceError),
     #[error("Failed to send request: {0}")]
@@ -84,6 +86,13 @@ impl VmmInstance {
     /// let vmm = VmmInstance::new(VmmConfig::default()).expect("Failed to create vmm");
     /// ```
     pub fn new(vmm_config: VmmConfig) -> Result<Self, Error> {
+        common::ensure_log_dirs(
+            &vmm_config.log_file,
+            vmm_config.log_json_file.as_deref(),
+            vmm_config.log_stderr,
+        )
+        .map_err(Error::LogDirectoryCreation)?;
+
         let now = std::time::Instant::now();
         let local = Local::now();
         let tm1 = std::time::Instant::now().duration_since(now);
