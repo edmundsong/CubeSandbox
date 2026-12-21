@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use containerd_shim_cube_rs::common::utils::VM_PATH;
+use containerd_shim_cube_rs::common::utils::vm_path;
 use containerd_shim_cube_rs::container::container_mgr::ContainerInfo;
 use containerd_shim_cube_rs::container::exec::Tty;
 use containerd_shim_cube_rs::log::Log;
@@ -187,7 +187,7 @@ async fn run_one_sandbox(args: &Args, seq: usize) -> Result<RunOutcome, String> 
         seq % 10_000
     );
     let cid = format!("{id}app");
-    let vm_dir = std::path::Path::new(VM_PATH).join(&id);
+    let vm_dir = vm_path().join(&id);
 
     let rootfs = serde_json::json!([{
         "file": canon(&args.rootfs, "rootfs"),

@@ -39,13 +39,36 @@ use crate::sandbox::pmem::Pmem;
 pub const SHIM_PID_FILE: &str = "shim.pid";
 pub const VMM_PID_FILE: &str = "vmm.pid";
 pub const ADDRESS_FILE: &str = "address";
-pub const VM_PATH: &str = "/run/vc/vm/";
-
-pub const IMAGE_VERSION: &str = "/usr/local/services/cubetoolbox/cube-image/version";
-
-const SNAPSHOT_BASE_DIR: &str = "/usr/local/services/cubetoolbox/cube-snapshot";
-
+pub const VM_PATH: &str = "/run/vc/vm";
+const DEFAULT_CUBE_BASE_PATH: &str = "/usr/local/services/cubetoolbox";
 const DEV_URANDOM: &str = "/dev/urandom";
+
+fn configured_path(value: Option<std::ffi::OsString>, default: &str) -> PathBuf {
+    value
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(default))
+}
+
+fn cube_base_path() -> PathBuf {
+    configured_path(std::env::var_os("CUBE_BASE_PATH"), DEFAULT_CUBE_BASE_PATH)
+}
+
+pub fn vm_path() -> PathBuf {
+    configured_path(std::env::var_os("CUBE_VM_PATH"), VM_PATH)
+}
+
+pub fn default_os_image_path() -> PathBuf {
+    cube_base_path().join("cube-image/cube-guest-image-cpu.img")
+}
+
+pub fn default_agent_path() -> PathBuf {
+    cube_base_path().join("cube-agent/cube-agent.ext4")
+}
+
+fn default_snapshot_base_dir(product: &str) -> PathBuf {
+    cube_base_path().join("cube-snapshot").join(product)
+}
 
 const PASSFD_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const PASSFD_ACK_MAX_LINE_LEN: usize = 64;
@@ -223,12 +246,13 @@ impl Utils {
     }
 
     pub fn get_image_version() -> CResult<String> {
-        let mut file = File::open(IMAGE_VERSION)
-            .map_err(|e| format!("open file {} failed:{}", IMAGE_VERSION, e))?;
+        let version_path = default_os_image_path().with_file_name("version");
+        let mut file = File::open(&version_path)
+            .map_err(|e| format!("open file {} failed:{}", version_path.display(), e))?;
 
         let mut version = String::new();
         file.read_to_string(&mut version)
-            .map_err(|e| format!("read file {} failed:{}", IMAGE_VERSION, e))?;
+            .map_err(|e| format!("read file {} failed:{}", version_path.display(), e))?;
         Ok(version.trim().to_string())
     }
 
@@ -268,13 +292,13 @@ impl Utils {
         Ok(version.trim().to_string())
     }
 
-    pub fn get_snapshot_base_dir(base: Option<&str>, _product: &str) -> String {
+    pub fn get_snapshot_base_dir(base: Option<&str>, product: &str) -> String {
         if let Some(base_dir) = base {
             return base_dir.to_string();
         }
-        let mut pb = PathBuf::from(SNAPSHOT_BASE_DIR);
-        pb.push(PRODUCT_CUBEBOX);
-        pb.to_str().unwrap().to_string()
+        default_snapshot_base_dir(product)
+            .to_string_lossy()
+            .into_owned()
     }
 
     pub fn get_snapshot_metadata_file(base: &str, cpu: u32, memory: u64) -> String {
@@ -308,7 +332,7 @@ impl Utils {
 
     pub fn clean_sandbox_resource(sandbox_id: &String) -> CResult<()> {
         //delete vmm workdir
-        let vm_dir = PathBuf::from(VM_PATH).join(sandbox_id);
+        let vm_dir = vm_path().join(sandbox_id);
         let ret_vmdir: Result<(), String> = match fs::remove_dir_all(&vm_dir) {
             Ok(_) => Ok(()),
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
@@ -466,11 +490,15 @@ impl Utils {
     }
 
     pub fn vsock_path(sandbox_id: &str) -> PathBuf {
-        PathBuf::from(format!("{}/{}/cube.sock", VM_PATH, sandbox_id))
+        vm_path().join(sandbox_id).join("cube.sock")
     }
 
     pub fn chapi_path(sandbox_id: &str) -> String {
-        format!("{}/{}/chapi", VM_PATH, sandbox_id)
+        vm_path()
+            .join(sandbox_id)
+            .join("chapi")
+            .to_string_lossy()
+            .into_owned()
     }
 
     pub fn gen_vsock_config(sandbox_id: &str) -> VsockConfig {
@@ -828,12 +856,18 @@ mod tests {
 
     #[test]
     fn utils_get_snapshot_base_dir() {
-        let cubebox = format!("{}/{}", SNAPSHOT_BASE_DIR, PRODUCT_CUBEBOX);
+        let cubebox = default_snapshot_base_dir(PRODUCT_CUBEBOX)
+            .to_string_lossy()
+            .into_owned();
+        let other_product = default_snapshot_base_dir("other")
+            .to_string_lossy()
+            .into_owned();
         assert_eq!(
             Utils::get_snapshot_base_dir(Some("/123"), "test"),
             "/123".to_string()
         );
         assert_eq!(Utils::get_snapshot_base_dir(None, PRODUCT_CUBEBOX), cubebox);
+        assert_eq!(Utils::get_snapshot_base_dir(None, "other"), other_product);
     }
 
     #[test]
@@ -928,7 +962,16 @@ mod tests {
     #[test]
     fn utils_vsock_path() {
         let p = Utils::vsock_path("123");
-        assert_eq!(p, PathBuf::from(format!("{}/{}/cube.sock", VM_PATH, "123")));
+        assert_eq!(p, vm_path().join("123").join("cube.sock"));
+    }
+
+    #[test]
+    fn configured_path_uses_override_or_default() {
+        assert_eq!(
+            configured_path(Some("/tmp/cube".into()), VM_PATH),
+            PathBuf::from("/tmp/cube")
+        );
+        assert_eq!(configured_path(None, VM_PATH), PathBuf::from(VM_PATH));
     }
 
     #[test]

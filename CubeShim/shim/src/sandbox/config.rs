@@ -92,8 +92,12 @@ impl Default for Config {
             pmem_path_map: HashMap::new(),
             vm_res: VmResource::default(),
             kernel: KERNEL_SCF.to_string(),
-            agent_path: DEFAULT_AGENT_PATH.to_string(),
-            os_image_path: IMAGE_PATH.to_string(),
+            agent_path: crate::common::utils::default_agent_path()
+                .to_string_lossy()
+                .into_owned(),
+            os_image_path: crate::common::utils::default_os_image_path()
+                .to_string_lossy()
+                .into_owned(),
             snapshot_base: String::new(),
             snapshot_memory_vol_url: None,
             fs: None,
@@ -159,8 +163,12 @@ impl Config {
 
         let prod = PRODUCT_CUBEBOX.to_string();
         let mut kernel = KERNEL_SCF.to_string();
-        let mut agent_path = DEFAULT_AGENT_PATH.to_string();
-        let mut os_image_path = IMAGE_PATH.to_string();
+        let mut agent_path = crate::common::utils::default_agent_path()
+            .to_string_lossy()
+            .into_owned();
+        let mut os_image_path = crate::common::utils::default_os_image_path()
+            .to_string_lossy()
+            .into_owned();
 
         if let Some(kernel_path) = anno.get(ANNO_VM_KERNEL) {
             kernel = kernel_path.clone();

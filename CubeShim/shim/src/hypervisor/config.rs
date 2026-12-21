@@ -238,7 +238,11 @@ impl VmConfig {
 
 impl Default for VmConfig {
     fn default() -> Self {
-        Self::new(IMAGE_PATH, DEFAULT_AGENT_PATH)
+        let os_image = utils::default_os_image_path()
+            .to_string_lossy()
+            .into_owned();
+        let agent = utils::default_agent_path().to_string_lossy().into_owned();
+        Self::new(&os_image, &agent)
     }
 }
 

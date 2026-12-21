@@ -290,7 +290,7 @@ impl SandBox {
                 );
             }
         }
-        let mut vm_dir = PathBuf::from(utils::VM_PATH);
+        let mut vm_dir = utils::vm_path();
         vm_dir.push(self.id.clone());
         stdfs::create_dir_all(vm_dir).map_err(|e| format!("Mkdir vm run dir failed:{}", e))?;
         self.inited = true;
@@ -2343,7 +2343,7 @@ mod tests {
 
         let id = format!("tdxsmoke{:012}", std::process::id());
         let cid = format!("{id}app");
-        let vm_dir = std::path::Path::new(super::utils::VM_PATH).join(&id);
+        let vm_dir = super::utils::vm_path().join(&id);
         let image = |key| {
             std::fs::canonicalize(std::env::var(key).expect(key))
                 .expect(key)

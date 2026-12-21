@@ -2,8 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-use crate::common::utils::Utils;
-use crate::common::utils::VM_PATH;
+use crate::common::utils::{default_os_image_path, vm_path, Utils};
 use crate::common::CResult;
 use crate::hypervisor::config::VmConfig;
 use crate::hypervisor::snapshot::{self, SnapshotInfo};
@@ -39,6 +38,7 @@ pub const P_PATH: &str = "path";
 pub const P_DISK: &str = "disk";
 pub const P_PMEM: &str = "pmem";
 pub const P_KERNEL: &str = "kernel";
+pub const P_OS_IMAGE: &str = "os-image";
 pub const P_NO_TAP: &str = "notap";
 pub const P_RES: &str = "resource";
 pub const P_FORCE: &str = "force";
@@ -78,6 +78,7 @@ pub struct Snapshot {
     id: String,
     path: String,
     kernel: String,
+    os_image_path: String,
     tap: bool,
     force: bool,
     ch_rx: Option<Receiver<NotifyEvent>>,
@@ -260,7 +261,10 @@ impl Snapshot {
     }
 
     fn boot_vm(&mut self) -> CResult<()> {
-        let mut vm_config = VmConfig::default();
+        let agent_path = crate::common::utils::default_agent_path()
+            .to_string_lossy()
+            .into_owned();
+        let mut vm_config = VmConfig::new(&self.os_image_path, &agent_path);
         vm_config
             .set_kernel(self.kernel.clone())
             .set_vcpus(self.res.cpu)
@@ -304,7 +308,7 @@ impl Snapshot {
             .add_pmems(&self.pmem)
             .add_fs(&fs);
 
-        let mut vm_dir = PathBuf::from(VM_PATH);
+        let mut vm_dir = vm_path();
         vm_dir.push(self.id.clone());
         let vsock_ptr = FilePtr::new(vm_dir.clone().to_str().unwrap())?;
         self.vsock_ptr = Some(vsock_ptr);
@@ -397,10 +401,9 @@ impl Snapshot {
 
     fn store_metadata(&self) -> CResult<()> {
         let mut snap_info = SnapshotInfo::new(self.res.cpu, self.res.memory);
-        snap_info.image_version = Utils::get_image_version()?;
-        snap_info.agent_version = Some(Utils::get_agent_version(
-            crate::hypervisor::config::DEFAULT_AGENT_PATH,
-        )?);
+        snap_info.set_image_version_for_path(&self.os_image_path)?;
+        let agent_path = crate::common::utils::default_agent_path();
+        snap_info.agent_version = Some(Utils::get_agent_version(&agent_path.to_string_lossy())?);
         snap_info.kernel_version = Utils::get_kernel_version(self.kernel.as_str())?;
         snap_info.app_snapshot_container_id = self.container_id.clone();
         for d in &self.disk {
@@ -454,6 +457,18 @@ impl Snapshot {
 
         Ok(())
     }
+}
+
+fn resolve_os_image_path(explicit_path: Option<String>, pmems: &[Pmem]) -> String {
+    explicit_path
+        .filter(|path| !path.is_empty())
+        .or_else(|| {
+            pmems
+                .iter()
+                .find(|pmem| pmem.id == HYP_OS_IMAGE_ID && !pmem.file.is_empty())
+                .map(|pmem| pmem.file.clone())
+        })
+        .unwrap_or_else(|| default_os_image_path().to_string_lossy().into_owned())
 }
 
 fn clear_dir_contents(path: &Path) -> CResult<()> {

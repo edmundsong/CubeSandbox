@@ -35,8 +35,9 @@ pub fn verify_container_id(id: &str) -> Result<String> {
     }
 
     // Search for matching entries in the VM_PATH directory
-    std::fs::read_dir(utils::VM_PATH)
-        .map_err(|e| anyhow!("can not read directory {}: {}", utils::VM_PATH, e))?
+    let vm_path = utils::vm_path();
+    std::fs::read_dir(&vm_path)
+        .map_err(|e| anyhow!("can not read directory {}: {}", vm_path.display(), e))?
         .filter_map(|entry| entry.ok())
         .find_map(|entry| {
             entry
@@ -53,7 +54,7 @@ pub fn verify_container_id(id: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fs, path::Path};
+    use std::fs;
 
     #[test]
     fn test_verify_container_id() {
@@ -66,7 +67,7 @@ mod tests {
         // Test valid ID with temporary directory
         let long_id = "7b20f3d17956f9a42b8c6e2792bcdbc37df9538b8cbdba330252db9c1b7acb5c";
         let short_id = &long_id[..9];
-        let dir_name = Path::new(utils::VM_PATH).join(long_id);
+        let dir_name = utils::vm_path().join(long_id);
 
         // Ensure the directory is created successfully
         let created = fs::create_dir_all(&dir_name);

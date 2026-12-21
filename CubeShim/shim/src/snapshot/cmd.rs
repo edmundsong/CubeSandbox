@@ -61,6 +61,10 @@ pub struct SnapshotArgs {
     )]
     pub kernel: String,
 
+    /// OS image path used by the snapshot VM and recorded in metadata.
+    #[arg(long = "os-image", value_name = "OS image path", required = false)]
+    pub os_image: Option<String>,
+
     /// Don't create tap
     #[arg(long = "notap", help = "don't create tap", action = ArgAction::SetTrue, required = false)]
     pub notap: bool,
@@ -142,6 +146,7 @@ impl TryFrom<SnapshotArgs> for Snapshot {
         snapshot.res = Utils::anno_to_obj::<VmResource>(&args.resource)?;
         snapshot.disk = Utils::anno_to_obj::<Vec<Disk>>(&args.disk)?;
         snapshot.pmem = Utils::anno_to_obj::<Vec<Pmem>>(&args.pmem)?;
+        snapshot.os_image_path = super::resolve_os_image_path(args.os_image, &snapshot.pmem);
         snapshot.path = args.path;
         snapshot.kernel = args.kernel;
         snapshot.tap = !args.notap;
@@ -164,5 +169,46 @@ impl TryFrom<SnapshotArgs> for Snapshot {
         }
         println!("InstanceId: {}", snapshot.id);
         Ok(snapshot)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::resolve_os_image_path;
+    use crate::sandbox::pmem::{Pmem, HYP_OS_IMAGE_ID};
+
+    #[test]
+    fn resolve_os_image_path_uses_builtin_pmem_path() {
+        let expected = "/custom/cube-guest-image-cpu.img";
+        let pmem = Pmem {
+            file: expected.to_string(),
+            id: HYP_OS_IMAGE_ID.to_string(),
+            ..Default::default()
+        };
+
+        assert_eq!(resolve_os_image_path(None, &[pmem]), expected);
+    }
+
+    #[test]
+    fn resolve_os_image_path_prefers_explicit_path() {
+        let pmem = Pmem {
+            file: "/pmem/cube-image.img".to_string(),
+            id: HYP_OS_IMAGE_ID.to_string(),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            resolve_os_image_path(Some("/custom/cube-image.img".to_string()), &[pmem]),
+            "/custom/cube-image.img"
+        );
+    }
+
+    #[test]
+    fn resolve_os_image_path_defaults_when_builtin_pmem_is_missing() {
+        let expected = crate::common::utils::default_os_image_path()
+            .to_string_lossy()
+            .into_owned();
+
+        assert_eq!(resolve_os_image_path(None, &[]), expected);
     }
 }
