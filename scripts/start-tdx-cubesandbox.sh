@@ -25,7 +25,7 @@ MEM_MIB="${TDX_MEM_MIB:-1024}"
 CMD="${TDX_CMD:-uname -a && cat /proc/uptime}"
 HOLD=0
 BUILD=0
-TIMEOUT_S="${TDX_TIMEOUT:-60}"
+TIMEOUT_S="${TDX_TIMEOUT:-20}"
 CUBE_BASE_PATH="${CUBE_BASE_PATH:-/usr/local/services/cubetoolbox}"
 KERNEL_SOURCE_TAG="${TDX_KERNEL_SOURCE_TAG:-6.6.119-49.6}"
 ASSET_DIR="${TDX_TEST_ASSET_DIR:-${REPO_ROOT}/_output/tdx-test}"
@@ -66,7 +66,7 @@ Options:
 	--rootfs <PATH>         Existing container rootfs override (otherwise built locally)
   --cmd <SHELL_CMD>       Command to run inside the TD container (shim mode)
   --hold                  Keep the TD alive until Ctrl+C (shim mode)
-  --timeout <SEC>         Timeout in seconds (default: 60)
+	--timeout <SEC>         Timeout in seconds (default: 20)
   --build                 Build tdx_sandbox / cube-hypervisor before running
   --log-dir <DIR>         Log directory for hypervisor mode
   --base-path <DIR>       Cubelet base path for install-artifacts (default: /usr/local/services/cubetoolbox)
@@ -89,6 +89,42 @@ EOF
 die() {
 	printf 'ERROR: %s\n' "$*" >&2
 	exit 1
+}
+
+report_shim_timing() {
+	local line
+	while IFS= read -r line || [[ -n "$line" ]]; do
+		if [[ "$line" == TDX_SANDBOX_OK\ * ]]; then
+			printf '\n========== TDX STARTUP TIMING ==========\n'
+			printf '%s\n' "$line"
+			printf '========================================\n\n'
+		else
+			printf '%s\n' "$line"
+		fi
+	done
+}
+
+report_hypervisor_timing() {
+	local start_ms="$1" line guest_ready_ms now_ms reported=0 line_ending=$'\n'
+	[[ -t 1 ]] && line_ending=$'\r\n'
+	while IFS= read -r line || [[ -n "$line" ]]; do
+		line="${line%$'\r'}"
+		printf '%s%s' "$line" "$line_ending"
+		if ((reported)) || [[ "$line" != *"ttRPC server started at:"* ]]; then
+			continue
+		fi
+
+		guest_ready_ms="${line##*ttRPC server started at:}"
+		guest_ready_ms="${guest_ready_ms%%[^0-9]*}"
+		if [[ "$guest_ready_ms" =~ ^[0-9]+$ ]]; then
+			now_ms="$(date +%s%3N)"
+			printf '%s========== TDX STARTUP TIMING ==========%s' "$line_ending" "$line_ending"
+			printf 'TDX_BOOT_TIMING mode=hypervisor host_ready_ms=%d guest_ready_ms=%s%s' \
+				"$((now_ms - start_ms))" "$guest_ready_ms" "$line_ending"
+			printf '========================================%s%s' "$line_ending" "$line_ending"
+			reported=1
+		fi
+	done
 }
 
 first_existing() {
@@ -261,7 +297,7 @@ if [[ "$MODE" == "shim" ]]; then
 	if ((HOLD)); then
 		EXTRA_ARGS+=(--hold)
 	fi
-	exec "$BIN" \
+	"$BIN" \
 		--mode tdx \
 		--cpus "$CPUS" \
 		--mem-mib "$MEM_MIB" \
@@ -272,7 +308,8 @@ if [[ "$MODE" == "shim" ]]; then
 		--rootfs "$ROOTFS" \
 		--cmd "$CMD" \
 		--timeout "$TIMEOUT_S" \
-		"${EXTRA_ARGS[@]}"
+		"${EXTRA_ARGS[@]}" | report_shim_timing
+	exit
 fi
 
 # --mode hypervisor: direct cube-hypervisor TD boot
@@ -302,16 +339,28 @@ VSOCK_SOCK="${LOG_DIR}/agent.sock"
 printf '  Logs:     %s\n' "$LOG_DIR"
 printf 'Booting TD via %s (timeout %ss)...\n' "$HYP_BIN" "$TIMEOUT_S"
 
-exec timeout "${TIMEOUT_S}s" "$HYP_BIN" \
-	--log-file "$VMM_LOG" \
-	--platform tdx=on \
-	--firmware "$FIRMWARE" \
-	--kernel "$KERNEL" \
-	--cmdline "root=/dev/vda cube.agent_dev=/dev/vdb rootflags=errors=remount-ro ro rootfstype=ext4 panic=1 no_timer_check noreplace-smp printk.devkmsg=on console=hvc0 net.ifnames=0 audit=0 LANG=C raid=noautodetect agent.debug_console agent.debug_console_vport=1026 mitigations=off highres=off clocksource=kvm-clock agent.unified_cgroup_hierarchy=true" \
-	--cpus "boot=${CPUS}" \
-	--memory "size=${MEM_MIB}M" \
-	--disk "path=${OS_IMAGE},readonly=on,id=disk-cube-os-image" \
-	     "path=${AGENT_IMAGE},readonly=on,id=disk-cube-agent" \
-	--vsock "cid=3,socket=${VSOCK_SOCK}" \
-	--serial "file=${SERIAL_LOG}" \
+HYP_ARGS=(
+	--log-file "$VMM_LOG"
+	--platform tdx=on
+	--firmware "$FIRMWARE"
+	--kernel "$KERNEL"
+	--cmdline "root=/dev/vda cube.agent_dev=/dev/vdb rootflags=errors=remount-ro ro rootfstype=ext4 panic=1 no_timer_check noreplace-smp printk.devkmsg=on console=hvc0 net.ifnames=0 audit=0 LANG=C raid=noautodetect agent.debug_console agent.debug_console_vport=1026 mitigations=off highres=off clocksource=kvm-clock agent.unified_cgroup_hierarchy=true"
+	--cpus "boot=${CPUS}"
+	--memory "size=${MEM_MIB}M"
+	--disk "path=${OS_IMAGE},readonly=on,id=disk-cube-os-image"
+	"path=${AGENT_IMAGE},readonly=on,id=disk-cube-agent"
+	--vsock "cid=3,socket=${VSOCK_SOCK}"
+	--serial "file=${SERIAL_LOG}"
 	--console tty
+)
+HYP_COMMAND=(timeout "${TIMEOUT_S}s" "$HYP_BIN" "${HYP_ARGS[@]}")
+
+if ! command -v script >/dev/null 2>&1; then
+	printf 'WARNING: util-linux script is unavailable; hypervisor startup timing will not be summarized.\n' >&2
+	exec "${HYP_COMMAND[@]}"
+fi
+
+printf -v HYP_COMMAND_LINE '%q ' "${HYP_COMMAND[@]}"
+START_MS="$(date +%s%3N)"
+script --quiet --return --flush --command "$HYP_COMMAND_LINE" /dev/null |
+	report_hypervisor_timing "$START_MS"
